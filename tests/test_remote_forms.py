@@ -57,6 +57,22 @@ def test_form_links_belong_to_application():
                    short.replace("https:", "http:")):
         assert not google_form_url(unsafe)
     assert not application_form(f"Várias vagas. Candidate-se: {short} ou {long}")
+    support = f"If you need accommodations during the application process, please complete this form {long}"
+    assert not application_form(support)
+    assert application_form(f"{support}\nComo se candidatar: {short}") == short
+    html = BeautifulSoup('<h1>Applicant Accommodation Request</h1><form action="/formResponse"></form>', "html.parser")
+    assert inspect_page(long, html, ["developer"]).status == "auxiliary"
+
+
+def test_ad_deadline_takes_precedence_over_open_form(job, settings, now):
+    from src.collectors.google_forms import form_state
+
+    html = BeautifulSoup('<p>Inscrições até 10 de outubro de 2020</p><form action="/formResponse"></form>', "html.parser")
+    assert form_state(html, now) == "closed"
+    form = "https://forms.gle/expired"
+    posting = job.model_copy(update={"published_at": now, "form_url": form, "form_status": "open",
+                                     "description": f"Preencha o formulário {form} até 20/10/2020."})
+    assert evaluate(posting, settings, now - timedelta(hours=36), now).reason == "Candidaturas encerradas no anúncio"
 
 
 def test_real_dates_and_open_form_window(job, settings, now):
@@ -128,11 +144,11 @@ def test_old_history_recovers_ai_rejection_preserves_status_and_filters_modality
         visible = list(repo.visible_approved())
         assert [r["id"] for r in visible] == [good_id]
         assert repo.lookup(local_only)[0]["status"] == "entrevista"
-        repo.set_status(good_id, "salva")
+        repo.set_status(good_id, "candidatado")
         changed = job.model_copy(update={"workplace": "hybrid"})
         repo.record(changed, evaluate_fit(changed, settings), now)
         assert not list(repo.visible_approved())
-        assert repo.lookup(changed)[0]["status"] == "salva"
+        assert repo.lookup(changed)[0]["status"] == "candidatado"
 
 
 def test_refresh_closed_form_preserves_an_independent_career_page(tmp_path, settings, job, now, monkeypatch):
@@ -195,13 +211,13 @@ def test_linked_form_completes_ad_and_recheck_with_pleno_removes_it(tmp_path, se
         row, = repo.visible_approved()
         assert calls == [short] and "Seu e-mail" not in row["posting"]
         assert "No formulário · Desenvolvedor Júnior" in write_panel(repo, tmp_path).read_text(encoding="utf-8")
-        repo.set_status(row["id"], "salva")
+        repo.set_status(row["id"], "candidatado")
         title = "Desenvolvedor Pleno"
         ctx = Context(settings, now + timedelta(days=1), 36, None, set(), None)
         asyncio.run(runner.refresh_saved_forms(ctx, repo, {}))
         assert calls == [short, public] and not list(repo.visible_approved())
         saved, = repo.approved()
-        assert saved["status"] == "salva" and "Senioridade acima do perfil" in saved["decision"]
+        assert saved["status"] == "candidatado" and "Senioridade acima do perfil" in saved["decision"]
 
 
 def test_transient_form_read_failure_preserves_prior_rejection_and_open_recheck_recovers(tmp_path, settings, job, monkeypatch):

@@ -84,7 +84,7 @@ def test_unique_url_constraint_and_saved_job_never_overwritten(tmp_path, job, no
     repo = Repository(db_path)
     with closing(repo.db):
         first_id = repo.record(job, Decision(eligible=True, reason="ok", score=8.5), now)
-        repo.set_status(first_id, "salva")
+        repo.set_status(first_id, "candidatado")
 
         # Segunda coleta trazendo o mesmo link (mesmo com tracking extra) e decisão inelegível não pode apagar nem duplicar
         same_link_with_utm = job.model_copy(update={"url": job.url + "?utm_campaign=teste"})
@@ -93,7 +93,7 @@ def test_unique_url_constraint_and_saved_job_never_overwritten(tmp_path, job, no
 
         approved_rows = list(repo.approved())
         assert len(approved_rows) == 1
-        assert approved_rows[0]["status"] == "salva"
+        assert approved_rows[0]["status"] == "candidatado"
         assert approved_rows[0]["url"] == job.url
 
         # Garante índice UNIQUE real na coluna url no SQLite

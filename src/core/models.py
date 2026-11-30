@@ -3,15 +3,18 @@ import hashlib
 import json
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pydantic import AwareDatetime, BaseModel, Field, computed_field, field_validator
 
-Status = Literal["nova", "salva", "candidatado", "entrevista", "descartada"]
+Status = Literal["nova", "candidatado", "entrevista", "descartada"]
+STATUS_LABELS = {"nova": "Nova", "candidatado": "Candidatura enviada", "entrevista": "Entrevista", "descartada": "Descartada"}
+FORM_VERIFICATION_AGE = timedelta(hours=24)
 Precision = Literal["timestamp", "day", "native", "discovery", "first_seen", "updated", "unknown"]
 Workplace = Literal["unknown", "remote", "hybrid", "onsite"]
-FormStatus = Literal["listed", "open", "closed", "unrelated"]
+FormStatus = Literal["listed", "open", "closed", "unrelated", "auxiliary"]
 
 
 def plain(text: str) -> str:
@@ -73,6 +76,11 @@ class JobPosting(JobDetails):
     salary: str = ""
     status: Status = "nova"
 
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_legacy_status(cls, value):
+        return "nova" if value == "salva" else value
+
     @field_validator("url")
     @classmethod
     def clean_url(cls, value: str) -> str:
@@ -90,11 +98,23 @@ class JobPosting(JobDetails):
 
     @property
     def active_form(self) -> str | None:
-        return self.form_url if self.form_status in ("listed", "open") else None
+        from src.core.forms import AUXILIARY_FORM, application_closed
+        if not self.form_url or self.form_status not in ("listed", "open"):
+            return None
+        if self.form_details and AUXILIARY_FORM.search(plain(self.form_details.title)):
+            return None
+        return None if application_closed(self.description) else self.form_url
+
+    @property
+    def verified_form(self) -> str | None:
+        if self.form_status == "open" and self.form_checked_at:
+            if timedelta(0) <= datetime.now(timezone.utc) - self.form_checked_at <= FORM_VERIFICATION_AGE:
+                return self.active_form
+        return None
 
     @property
     def profile_details(self) -> JobDetails:
-        if self.form_status != "open" or not self.form_details:
+        if self.form_status != "open" or not self.active_form or not self.form_details:
             return self
         if self.title == self.form_details.title and self.description == self.form_details.description:
             return self

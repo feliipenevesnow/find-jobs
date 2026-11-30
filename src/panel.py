@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -6,7 +7,7 @@ from string import Template
 from tempfile import NamedTemporaryFile
 
 from src.core.config import Settings
-from src.core.models import Decision, JobPosting
+from src.core.models import FORM_VERIFICATION_AGE, STATUS_LABELS, Decision, JobPosting
 from src.filters.workplace import workplace
 from src.storage.repository import Repository
 
@@ -37,7 +38,8 @@ def card(row, *, in_last_hunt: bool = False) -> str:
     facts.append("Nota do painel calculada pelas regras do perfil")
     details = "".join(f"<li>{escape(fact)}</li>" for fact in facts)
     link = escape(job.url, quote=True)
-    form = bool(job.active_form)
+    form = 2 if job.verified_form else int(bool(job.active_form))
+    verified_until = int((job.form_checked_at + FORM_VERIFICATION_AGE).timestamp()) if form == 2 else 0
     form_link = ""
     form_note = ""
     open_class, open_label = "open", "Abrir anúncio ↗"
@@ -49,7 +51,9 @@ def card(row, *, in_last_hunt: bool = False) -> str:
                          'rel="noopener noreferrer">Abrir Google Forms ↗</a>')
         label = "aberto na consulta" if job.form_status == "open" else "indicado no anúncio"
         if job.form_status == "open" and job.form_checked_at:
-            label += f" de {job.form_checked_at.astimezone():%d/%m/%Y}"
+            label += f" de {job.form_checked_at.astimezone():%d/%m/%Y às %H:%M}"
+        if job.form_status == "open" and form != 2:
+            label += " · precisa ser reconfirmado"
         form_note = f'<p class="form-note">Google Forms · {label}</p>'
         if job.form_status == "open" and job.form_details and job.form_details.title and job.form_details.title != job.title:
             form_note += f'<p class="meta">No formulário · {escape(job.form_details.title)}</p>'
@@ -61,11 +65,15 @@ def card(row, *, in_last_hunt: bool = False) -> str:
         timing = f" · Publicação em {job.published_at.astimezone():%d/%m/%Y}"
     else:
         timing = ""
-    status = "" if row["status"] == "nova" else f' · {escape(row["status"].capitalize())}'
-    return f"""<article class="job" data-time="{int(date.timestamp())}" data-score="{decision.score}" data-form="{int(form)}" data-last-hunt="{int(in_last_hunt)}">
+    status = row["status"] if row["status"] in STATUS_LABELS else "nova"
+    status_label = STATUS_LABELS[status]
+    steps = "".join(f'<span title="{label}"></span>' for label in STATUS_LABELS.values())
+    return f"""<article class="job" data-status="{status}" data-time="{int(date.timestamp())}" data-score="{decision.score}" data-form="{form}" data-form-until="{verified_until}" data-last-hunt="{int(in_last_hunt)}">
       <div class="job-top"><p class="company">{company}</p><span class="score" aria-label="Aderência {score} de 10">{score}<small>/10</small></span></div>
       <h2><a href="{link}" target="_blank" rel="noopener noreferrer">{escape(job.title)}</a></h2>
-      <p class="meta">{escape(location)} · {escape(SOURCE_NAMES.get(job.source, job.source))}{status}</p>
+      <p class="meta">{escape(location)} · {escape(SOURCE_NAMES.get(job.source, job.source))}
+      <span class="status-label">{status_label}</span></p>
+      <div class="status-track" role="img" aria-label="Etapa: {status_label}">{steps}</div>
       {form_note}
       <ul class="tags">{tags}</ul>
       <p class="found">Encontrada em {date:%d/%m/%Y às %H:%M}{timing}</p>
@@ -93,13 +101,26 @@ def write_panel(repo: Repository, directory: Path, settings: Settings | None = N
                    f'{run["sources_ok"]} de {run["sources_total"]} fontes responderam.')
         if run["errors"]:
             summary += f' Consultas com erro: {run["errors"]}.'
+        if run["sources_ok"] and not repo.hunt_complete(run):
+            summary += " Coleta parcial."
         stats = json.loads(run["source_stats"])
         if stats:
             body = "".join(f'<tr><th>{escape(SOURCE_NAMES.get(s["source"], s["source"]))}</th><td>{s["read"]}</td><td>{s["approved"]}</td>'
+                           f'<td>{s.get("forms_found", "—")}</td><td>{s.get("forms_open", "—")}</td>'
                            f'<td>{s["forms"]}</td><td>{s["queries_ok"]}</td><td>{s["errors"]}</td></tr>' for s in stats)
             coverage = ('<details class="coverage"><summary>Fontes da última busca</summary><table><thead>'
-                        '<tr><th>Fonte</th><th>Lidas</th><th>Aprovadas</th><th>Forms</th><th>Consultas OK</th>'
+                        '<tr><th>Fonte</th><th>Lidas</th><th>Aprovadas</th><th>Forms encontrados</th>'
+                        '<th>Verificados abertos</th><th>Forms aprovados</th><th>Consultas OK</th>'
                         '<th>Erros</th></tr></thead><tbody>' + body + '</tbody></table>')
+            reasons = Counter()
+            for stat in stats:
+                reasons.update(stat.get("form_reasons", {}))
+                if "index_results" in stat:
+                    coverage += f'<p>Busca na web · {stat["index_results"]} resultados no índice · {stat["pages_read"]} páginas lidas.</p>'
+            if reasons:
+                coverage += '<p>Motivos de descarte ou pendência de Forms</p><ul>' + "".join(
+                    f"<li>{escape(reason)} · {count}</li>" for reason, count in reasons.most_common()
+                ) + '</ul>'
             if settings:
                 calls, tokens = repo.ai_usage()
                 budget = settings.ai_budget

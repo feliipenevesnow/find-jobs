@@ -23,14 +23,14 @@ from rich.text import Text
 from src.collectors.google_forms import read_form
 from src.core.config import MAX_SEARCH_HOURS, Settings
 from src.core.hunt import hunt, print_ai_usage, print_evidence
-from src.core.models import JobDetails, JobPosting, normalized
+from src.core.models import STATUS_LABELS, JobDetails, JobPosting, normalized
 from src.filters.profile import read_profile
 from src.filters.rules import evaluate_fit
 from src.panel import write_panel
 from src.storage.repository import Repository
 
 ROOT = Path(__file__).resolve().parent
-STATUSES = ("nova", "salva", "candidatado", "entrevista", "descartada")
+STATUSES = tuple(STATUS_LABELS)
 
 
 def review_text(path: Path, settings: Settings, console: Console) -> None:
@@ -82,6 +82,7 @@ async def review_form(link: str, settings: Settings, console: Console) -> None:
         "closed": "Inscrições encerradas ou formulário removido.",
         "listed": "Leitura pública indisponível. O link pode exigir login ou estar temporariamente inacessível.",
         "unrelated": "O formulário não corresponde a uma candidatura para os cargos do perfil.",
+        "auxiliary": "O link leva a um formulário auxiliar ou de outro assunto.",
         "open": "Formulário aberto. O título e a apresentação são insuficientes para confirmar uma vaga de desenvolvimento.",
     }
     console.print(messages[form.status])
@@ -192,12 +193,15 @@ def main() -> int:
                             t_mid = datetime.combine(now_br.date(), dt_time(0, 0), tzinfo=br)
                             hours = max(12, min(30, math.ceil((now_br - t_mid).total_seconds() / 3600) + 1))
                         code = asyncio.run(hunt(settings, repo, hours, False, args.skip_ai, console))
-                        if code == 0:
+                        if code == 0 and repo.hunt_complete(repo.last_hunt()):
                             repo.complete(slot_key, datetime.now(timezone.utc))
+                        elif code == 0:
+                            console.print("Coleta parcial. O horário permanece pendente.")
+                            code = 2
                 else:
                     last = repo.last_hunt()
                     br = ZoneInfo("America/Sao_Paulo")
-                    done_today = (last and last["sources_ok"] and
+                    done_today = (repo.hunt_complete(last) and
                                   datetime.fromisoformat(last["finished"]).astimezone(br).date() == datetime.now(br).date())
                     if chosen_hours is not None or not args.diaria or not done_today:
                         code = asyncio.run(hunt(settings, repo, hours, False, args.skip_ai, console, extend_forms=chosen_hours is None))

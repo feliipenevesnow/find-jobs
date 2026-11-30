@@ -25,7 +25,8 @@ $results = foreach ($item in $tasks) {
     $action = New-ScheduledTaskAction -Execute $python -Argument $item.Args -WorkingDirectory $PSScriptRoot
     $trigger = New-ScheduledTaskTrigger -Daily -At ([datetime]::ParseExact($item.Time, 'HH:mm', $null))
     $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -MultipleInstances IgnoreNew -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 20)
     Register-ScheduledTask -TaskName $item.Name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
     $task = Get-ScheduledTask -TaskName $item.Name
     $info = Get-ScheduledTaskInfo -TaskName $item.Name

@@ -2,7 +2,7 @@ import re
 from datetime import datetime, timedelta
 
 from src.core.config import Settings
-from src.core.forms import google_form_url
+from src.core.forms import application_closed, google_form_url
 from src.core.models import Decision, Evidence, JobDetails, JobPosting, normalized, plain
 from src.filters.profile import extra_credit, has_term, relevant_evidence
 from src.filters.workplace import available_from_brazil, workplace
@@ -60,7 +60,9 @@ def location_rejection(job: JobDetails, settings: Settings) -> str | None:
     return None
 
 
-def application_rejection(job: JobPosting) -> str | None:
+def application_rejection(job: JobPosting, now: datetime | None = None) -> str | None:
+    if job.form_url and application_closed(job.description, now):
+        return "Candidaturas encerradas no anúncio"
     direct_boards = {"gupy", "amazon", "greenhouse", "ashby", "linkedin", "indeed", "vagascom", "infojobs"}
     if job.source not in direct_boards or google_form_url(job.url):
         if job.form_status == "closed":
@@ -125,11 +127,12 @@ def evaluate(job: JobPosting, settings: Settings, cutoff: datetime, now: datetim
         form_cutoff = min(cutoff, now - timedelta(days=settings.forms_lookback_days))
     if reason := publication_rejection(job, cutoff, now, previous_nube, first_seen, form_cutoff):
         return Decision(eligible=False, reason=reason)
-    return evaluate_application(job, settings, records)
+    return evaluate_application(job, settings, records, now=now)
 
 
-def evaluate_application(job: JobPosting, settings: Settings, records: list[Evidence] | None = None) -> Decision:
-    if reason := application_rejection(job):
+def evaluate_application(job: JobPosting, settings: Settings, records: list[Evidence] | None = None,
+                         *, now: datetime | None = None) -> Decision:
+    if reason := application_rejection(job, now):
         return Decision(eligible=False, reason=reason)
     fit = evaluate_fit(job, settings, records)
     # Uma falha de leitura não desfaz uma incompatibilidade já confirmada no mesmo formulário.

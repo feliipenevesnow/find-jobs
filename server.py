@@ -21,7 +21,7 @@ from rich.console import Console
 
 from src.core.config import MAX_SEARCH_HOURS, Settings
 from src.core.hunt import hunt
-from src.core.models import JobPosting
+from src.core.models import STATUS_LABELS, JobPosting
 from src.panel import write_panel
 from src.storage.repository import Repository
 
@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent
 BR = ZoneInfo("America/Sao_Paulo")
 MORNING_ALARM_HOUR = 8   # 08:00 -> busca vagas do dia anterior até a manhã atual
 EVENING_ALARM_HOUR = 18  # 18:00 -> busca vagas publicadas ao longo do dia atual
-STATUSES = ("nova", "salva", "candidatado", "entrevista", "descartada")
+STATUSES = tuple(STATUS_LABELS)
 log = logging.getLogger("findjobs.server")
 
 HUNT_LOCK = threading.Lock()
@@ -57,7 +57,7 @@ LIVE_UI_SNIPPET = """
     border: 1px solid var(--pine);
     background: var(--pine);
     color: #fff;
-    border-radius: .5rem;
+    border-radius: .65rem;
     padding: .42rem .85rem;
     font: inherit;
     font-size: .86rem;
@@ -73,11 +73,11 @@ LIVE_UI_SNIPPET = """
     justify-content: space-between;
     flex-wrap: wrap;
     gap: .5rem 1rem;
-    background: #eef4ef;
-    border: 1px solid var(--line);
-    border-radius: .65rem;
+    background: var(--glass);
+    border: 1px solid #fff;
+    border-radius: .8rem;
     padding: .7rem 1rem;
-    margin: -1rem 0 1.4rem;
+    margin: 0 0 1rem;
     font-size: .86rem;
     color: var(--ink);
   }
@@ -86,10 +86,10 @@ LIVE_UI_SNIPPET = """
     min-height: 2.05rem;
     padding: .22rem .55rem;
     font-size: .82rem;
-    border-radius: .45rem;
-    border: 1px solid #aabaae;
-    background: #f8faf7;
-    color: var(--ink);
+    border-radius: .55rem;
+    border: 1px solid var(--line);
+    background: var(--status-bg);
+    color: var(--accent);
   }
   .actions-right { display: inline-flex; align-items: center; gap: .65rem; flex-wrap: wrap; margin-left: auto; }
 </style>
@@ -98,13 +98,7 @@ LIVE_UI_SNIPPET = """
   const JOBS_MAP = __JOBS_MAP_JSON__;
   const INITIAL_HUNTING = __INITIAL_HUNTING__;
   const ALARM_INFO = __ALARM_INFO_JSON__;
-  const LABELS = {
-    nova: 'Nova',
-    salva: 'Salva',
-    candidatado: 'Candidatado',
-    entrevista: 'Entrevista',
-    descartada: 'Descartada'
-  };
+  const LABELS = __STATUS_LABELS_JSON__;
 
   const summaryEl = document.querySelector('.summary');
   if (summaryEl && ALARM_INFO) {
@@ -112,8 +106,7 @@ LIVE_UI_SNIPPET = """
     banner.className = 'alarm-banner';
     banner.innerHTML =
       '<span><strong>Alarmes diários ativos:</strong> 08:00 (vagas do dia anterior) e 18:00 (vagas do dia atual) · ' +
-      'Próxima busca automática: <strong>' + ALARM_INFO.next_label + '</strong></span>' +
-      '<span>Histórico salvo no SQLite (link único sem duplicatas)</span>';
+      'Próxima busca automática: <strong>' + ALARM_INFO.next_label + '</strong></span>';
     summaryEl.insertAdjacentElement('afterend', banner);
   }
 
@@ -126,11 +119,10 @@ LIVE_UI_SNIPPET = """
     statusFilter = document.createElement('select');
     statusFilter.id = 'status-filter';
     for (const [val, txt] of [
-      ['ativas', 'Ativas (ocultar descartadas)'],
       ['todas', 'Todas'],
+      ['ativas', 'Ativas (ocultar descartadas)'],
       ['nova', 'Somente novas'],
-      ['salva', 'Salvas'],
-      ['candidatado', 'Candidatado'],
+      ['candidatado', 'Candidatura enviada'],
       ['entrevista', 'Entrevista'],
       ['descartada', 'Descartadas']
     ]) {
@@ -275,7 +267,7 @@ LIVE_UI_SNIPPET = """
     const countEl = document.querySelector('#count');
     if (countEl) {
       countEl.textContent = (visible === 1 ? '1 oportunidade exibida' : visible + ' oportunidades exibidas') +
-        ' (' + allCards.length + ' salvas no banco)';
+        ' (' + allCards.length + ' no histórico)';
     }
     const emptyEl = document.querySelector('#empty');
     if (emptyEl) {
@@ -293,6 +285,10 @@ LIVE_UI_SNIPPET = """
     const info = JOBS_MAP[openLink.getAttribute('href')];
     if (!info) continue;
     card.dataset.status = info.status;
+    const statusLabel = card.querySelector('.status-label');
+    const statusTrack = card.querySelector('.status-track');
+    statusLabel.textContent = LABELS[info.status];
+    statusTrack.setAttribute('aria-label', 'Etapa: ' + LABELS[info.status]);
 
     const rightBox = document.createElement('div');
     rightBox.className = 'actions-right';
@@ -300,6 +296,9 @@ LIVE_UI_SNIPPET = """
     const select = document.createElement('select');
     select.className = 'status-select';
     select.setAttribute('aria-label', 'Status da candidatura');
+    const feedback = document.createElement('p');
+    feedback.className = 'status-feedback';
+    feedback.setAttribute('role', 'status');
     for (const [val, label] of Object.entries(LABELS)) {
       const opt = document.createElement('option');
       opt.value = val;
@@ -311,24 +310,23 @@ LIVE_UI_SNIPPET = """
     select.addEventListener('change', async () => {
       const nextStatus = select.value;
       select.disabled = true;
+      feedback.textContent = 'Salvando…';
       try {
         const res = await fetch('/api/status', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: info.id, status: nextStatus })
         });
-        if (res.ok) {
-          info.status = nextStatus;
-          card.dataset.status = nextStatus;
-          const meta = card.querySelector('.meta');
-          if (meta) {
-            const parts = meta.textContent.split(' · ');
-            const base = parts.slice(0, 2).join(' · ');
-            meta.textContent = nextStatus === 'nova' ? base : (base + ' · ' + LABELS[nextStatus]);
-          }
-          applyExtraFilters();
-        }
+        if (!res.ok) throw new Error('Falha ao salvar o status');
+        info.status = nextStatus;
+        card.dataset.status = nextStatus;
+        statusLabel.textContent = LABELS[nextStatus];
+        statusTrack.setAttribute('aria-label', 'Etapa: ' + LABELS[nextStatus]);
+        feedback.textContent = '';
+        applyExtraFilters();
       } catch (_) {
+        select.value = info.status;
+        feedback.textContent = 'Não foi possível salvar. Tente novamente.';
       } finally {
         select.disabled = false;
       }
@@ -337,6 +335,7 @@ LIVE_UI_SNIPPET = """
     actions.replaceChild(rightBox, openLink);
     rightBox.appendChild(select);
     rightBox.appendChild(openLink);
+    actions.after(feedback);
   }
 
   if (statusFilter) statusFilter.addEventListener('change', applyExtraFilters);
@@ -444,12 +443,15 @@ def _run_locked_hunt(config_path: Path, hours_override: int | None, alarm_slot: 
                     return True
             log.info("Iniciando coleta de vagas (motivo=%s, janela=%dh)...", SERVER_STATE["current_reason"], hours)
             code = asyncio.run(hunt(settings, repo, hours, False, skip_ai, console, extend_forms=extend_forms))
-            if code == 0 and alarm_slot:
+            complete = code == 0 and repo.hunt_complete(repo.last_hunt())
+            if complete and alarm_slot:
                 repo.complete(alarm_slot, datetime.now(timezone.utc))
             write_panel(repo, settings.database.parent, settings)
         if code != 0:
             SERVER_STATE["last_error"] = "Nenhuma fonte respondeu à busca."
-        return code == 0
+        elif not complete:
+            SERVER_STATE["last_error"] = "Coleta parcial. Algumas consultas falharam ou ficaram sem resposta."
+        return complete
     except Exception as exc:
         SERVER_STATE["last_error"] = str(exc)
         log.exception("Erro durante a coleta em segundo plano: %s", exc)
@@ -499,6 +501,7 @@ def render_live_panel(config_path: Path, auto_hunt: bool = True) -> bytes:
     alarm_info = {"next_label": stats["next_alarm"]} if auto_hunt else None
     injected = (
         LIVE_UI_SNIPPET
+        .replace("__STATUS_LABELS_JSON__", json.dumps(STATUS_LABELS, ensure_ascii=False))
         .replace("__JOBS_MAP_JSON__", json.dumps(jobs_map, ensure_ascii=False).replace("</", "<\\/"))
         .replace("__INITIAL_HUNTING__", "true" if HUNT_LOCK.locked() else "false")
         .replace("__DEFAULT_HOURS__", str(settings.hours))
@@ -532,7 +535,7 @@ def check_and_fire_alarms(config_path: Path) -> None:
         return
 
     # 1) Primeira execução ou banco ainda sem oportunidades salvas hoje
-    if last is None or (not morning_done and MORNING_ALARM_HOUR <= now_br.hour < EVENING_ALARM_HOUR):
+    if now_br.hour < EVENING_ALARM_HOUR and (last is None or (not morning_done and now_br.hour >= MORNING_ALARM_HOUR)):
         hours = compute_morning_hours(now_br)
         slot = "alarme_manha" if now_br.hour >= MORNING_ALARM_HOUR else None
         run_hunt_sync(config_path, hours_override=hours, alarm_slot=slot)
@@ -671,7 +674,10 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
                 try:
                     updated = repo.set_status(job_id, status)
                     if updated:
-                        write_panel(repo, settings.database.parent, settings)
+                        try:
+                            write_panel(repo, settings.database.parent, settings)
+                        except OSError:
+                            log.exception("Status atualizado. Falha ao reconstruir o painel em disco.")
                 finally:
                     repo.db.close()
 

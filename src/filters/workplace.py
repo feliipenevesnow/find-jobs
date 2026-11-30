@@ -35,8 +35,13 @@ REMOTE_TEXT = re.compile(
     r"|\b(?:atuar|trabalhar|trabalhando)\s+(?:remotamente|de forma remota)\b"
     r"|\b(?:trabalhe de (?:casa|qualquer lugar)|work from anywhere)\b", re.M)
 BR_REGION = re.compile(r"\b(?:bra[sz]il|br|bra|latam|latin america|america latina|south america|america do sul|americas|amer|worldwide|global|mundial|anywhere|qualquer lugar)\b")
-FOREIGN = r"(?:united states|usa|us|u\.s\.?|eua|estados unidos|canada|united kingdom|uk|europe|europa|emea|apac|india|germany|portugal|australia)"
-FOREIGN_ONLY = re.compile(rf"\b{FOREIGN}[- ]only\b|\b(?:only (?:in|within)|must (?:reside|live|be (?:located|based)) in|residir (?:em|nos?)|apenas (?:em|nos?|para residentes (?:em|nos?)))\s+(?:(?:the|os)\s+)?{FOREIGN}\b")
+FOREIGN = r"(?:united states|usa|us|u\.s\.?|eua|estados unidos|canada|united kingdom|uk|europe|europa|emea|apac|india|germany|portugal|australia|argentina|chile|uruguai|uruguay|paraguai|paraguay|colombia|mexico|peru|bolivia|equador|ecuador|venezuela)"
+FOREIGN_ONLY = re.compile(rf"\b{FOREIGN}[- ]only\b|\b(?:only (?:in|within)|must (?:reside|live|be (?:located|based)) in|residir (?:em|nos?|nas?)|(?:apenas|somente|exclusivamente) (?:em|nos?|nas?|para residentes (?:em|nos?|nas?)))\s+(?:(?:the|os)\s+)?{FOREIGN}\b")
+OPTIONAL_PRESENCE = re.compile(
+    r"\b(?:nao (?:e |sera )?(?:necessari[oa]|obrigatori[oa]|exigid[oa])|sem (?:necessidade|obrigacao))"
+    r"[^.!?;\n]{0,90}\b(?:presencial(?:mente)?|escritorio)\b"
+    r"|\b(?:not (?:required|necessary)|no (?:requirement|need))[^.!?;\n]{0,90}\b(?:on[ -]?site|in[ -]person|office)\b"
+)
 
 
 def workplace(job: JobDetails) -> tuple[Workplace, str]:
@@ -44,8 +49,8 @@ def workplace(job: JobDetails) -> tuple[Workplace, str]:
     labels = f"{job.title}\n{job.location}\n{job.level}"
     body = re.sub(r"(?m)^\s*[-*]?\s*\[\s*\].*$", "", job.description)
     body = re.sub(r"(?im)^\s*[-*]?\s*\[x\]\s*", "", body)
-    fields = TECHNICAL.sub("", plain(labels))
-    text = TECHNICAL.sub("", plain(body))
+    fields = OPTIONAL_PRESENCE.sub("", TECHNICAL.sub("", plain(labels)))
+    text = OPTIONAL_PRESENCE.sub("", TECHNICAL.sub("", plain(body)))
     text = re.sub(rf"\b(?:processo seletivo|entrevistas?|interviews?|hiring process)\s*[:=-]?\s*(?:(?:e|is|sera|sao|serao|100\s*%|fully|totalmente)\s+)*{REMOTE}\b", "", text)
     combined = fields + "\n" + text
     if job.workplace in ("hybrid", "onsite"):
@@ -59,7 +64,7 @@ def workplace(job: JobDetails) -> tuple[Workplace, str]:
     if job.workplace == "remote":
         return "remote", "Campo de modalidade da fonte · remoto"
     for label, value in (("Título", job.title), ("Local", job.location), ("Classificação da fonte", job.level)):
-        if match := re.search(rf"\b{REMOTE}\b", TECHNICAL.sub("", plain(value))):
+        if match := re.search(rf"\b{REMOTE}\b", OPTIONAL_PRESENCE.sub("", TECHNICAL.sub("", plain(value)))):
             return "remote", f"{label} · {match[0]}"
     if match := REMOTE_TEXT.search(text):
         return "remote", "Descrição · " + match[0].strip()

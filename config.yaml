@@ -65,11 +65,11 @@ community_channels: [vagasbackend, vagasfullstack, vagas_dev, CafeinaVagas, Vaga
 # O índice encontra endereços. A triagem lê a página original de cada resultado.
 web_pages_per_query: 5
 web_queries:
+  - '"forms.gle" ("desenvolvedor júnior" OR "dev jr") ("remoto" OR "home office") candidatura'
+  - '"forms.gle" ("backend" OR "frontend" OR "full stack") "preencha o formulário" remoto vaga'
+  - '"docs.google.com/forms" ("desenvolvedor" OR "programador") "como se candidatar" remoto'
+  - '"forms.gle" ("trainee desenvolvimento" OR "junior developer") remoto Brasil vaga'
   - 'site:docs.google.com/forms "viewform" vaga desenvolvedor júnior remoto'
-  - 'site:docs.google.com/forms "viewform" vaga programador remoto'
-  - 'site:docs.google.com/forms "viewform" processo seletivo desenvolvedor remoto'
-  - '"forms.gle" vaga desenvolvedor júnior remoto'
-  - '"docs.google.com/forms" vaga desenvolvedor júnior remoto'
   - 'site:programathor.com.br/jobs desenvolvedor júnior remoto'
   - 'site:inhire.app desenvolvedor júnior remoto'
   - 'site:jobs.quickin.io desenvolvedor júnior remoto'

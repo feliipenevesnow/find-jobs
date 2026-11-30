@@ -8,7 +8,7 @@ No Windows, dê dois cliques em **Abrir vagas.cmd**. Digite quantas horas deseja
 
 No painel servido por **iniciar_servidor.bat**, abra `http://localhost:8090`, escolha o **Período da busca** e clique em **Buscar vagas agora**. **Personalizado** aceita um número de horas. No terminal, o equivalente para sete dias é `.\.venv\Scripts\python.exe main.py --hours 168`.
 
-Após uma busca com período escolhido, o painel abre em **Última busca**. Em **Exibir vagas**, escolha **Todo o histórico salvo** para ver as aprovações anteriores. O filtro **Inscrição → Google Forms** mostra as vagas com esse canal de candidatura. O título de cada vaga abre o anúncio original.
+Após uma busca com período escolhido, o painel abre em **Última busca**. Em **Exibir vagas**, escolha **Todo o histórico salvo** para ver as aprovações anteriores. O filtro **Inscrição → Google Forms verificados** mostra os formulários que estavam abertos na última checagem. Em **Fontes da última busca**, veja os Forms encontrados, os abertos, os aprovados e os motivos de descarte. O título de cada vaga abre o anúncio original.
 
 Para ler o histórico imediatamente, inclusive offline, abra `data/painel.html`. O cabeçalho informa a hora da última busca, quantos portais responderam e eventuais erros. Uma página já aberta mostra os resultados novos ao ser recarregada.
 
@@ -117,11 +117,11 @@ Use `--skip-ai` para aplicar apenas as regras nessa rodada.
 
 ```powershell
 .\.venv\Scripts\python.exe main.py --list
-.\.venv\Scripts\python.exe main.py --status 42 salva
+.\.venv\Scripts\python.exe main.py --status 42 candidatado
 .\.venv\Scripts\python.exe main.py --status 42 entrevista
 ```
 
-Substitua `42` pelo ID exibido. Os estados disponíveis são `nova`, `salva`, `candidatado`, `entrevista` e `descartada`. A lista do terminal traz as últimas 50 oportunidades aprovadas. O painel permite consultar todo o histórico e mostra o estado de cada candidatura.
+Substitua `42` pelo ID exibido. Os estados disponíveis são `nova`, `candidatado`, `entrevista` e `descartada`. A lista do terminal traz as últimas 50 oportunidades aprovadas. O painel permite consultar todo o histórico e mostra o estado de cada candidatura.
 
 O SQLite reúne anúncios repetidos por URL e cruza publicações compatíveis de outras fontes. O histórico preserva os estados de candidatura. Ao aplicar o novo perfil, as aprovações antigas passam novamente pelas regras locais, inclusive vagas que a IA havia reprovado. Use `main.py --painel` para reconstruir a página a partir do banco.
 

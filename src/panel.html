@@ -8,33 +8,45 @@
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23175841'/%3E%3Cpath d='M24 20v-3a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v3h8a4 4 0 0 1 4 4v22a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4V24a4 4 0 0 1 4-4h8zm4-2v2h8v-2h-8zm-12 9v7h32v-7H16zm0 11v8h32v-8H36v2a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2H16z' fill='%23f6f7f0'/%3E%3C/svg%3E">
 <title>Minhas vagas · Caderno de vagas</title>
 <style>
-:root{color-scheme:light;--ink:#1e302a;--muted:#53675e;--pine:#175841;--line:#d6dfd4;--paper:#f6f7f0}
+:root{color-scheme:light;--ink:#18223a;--muted:#475570;--pine:#3b438f;--line:#c6d0e5;--paper:#eff3ff;--glass:rgba(255,255,255,.72);--shadow:0 20px 48px -30px #273c805f}
 *{box-sizing:border-box}
-body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 "Inter","Segoe UI",sans-serif}
-header{border-bottom:1px solid var(--line)}
-.wrap{width:min(65rem,92%);margin:auto}
+body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 4% 0%,#dedfff 0%,transparent 52%),radial-gradient(ellipse at 94% 10%,#dcedfa 0%,transparent 45%),linear-gradient(155deg,#f7f8ff,var(--paper) 62%,#e8f1fb);color:var(--ink);font:1rem/1.55 "Inter","Segoe UI",sans-serif}
+header{background:rgba(255,255,255,.62);backdrop-filter:blur(18px);border-bottom:1px solid rgba(255,255,255,.9)}
+.wrap{width:min(79rem,92%);margin:auto}
 .bar,.job-top,.actions,.tools{display:flex;align-items:center;justify-content:space-between;gap:1rem}
 .bar{min-height:4.1rem;flex-wrap:wrap;padding:.8rem 0}
-.brand{display:flex;align-items:center;gap:.65rem;font-weight:710}
-.mark{width:1.45rem;height:1.7rem;background:var(--pine);border-radius:2px 5px 5px 2px;border-left:4px double var(--paper)}
+.brand{display:flex;align-items:center;gap:.65rem;font-weight:740;letter-spacing:-.025em}
+.mark{width:1.75rem;height:1.75rem;background:linear-gradient(135deg,#6366e1,#3e418e);border-radius:.55rem;box-shadow:inset 0 1px 0 #ffffff70;display:grid;place-items:center}
+.mark::before{content:"";width:.75rem;height:.55rem;border:1.5px solid #fff;border-radius:.16rem;box-shadow:0 -3px 0 -1px #fff}
 .stamp,.meta,.found,.summary,label{color:var(--muted)}
 .stamp,.found{font-size:.83rem}
-main{padding:clamp(2rem,6vw,4rem) 0 4rem}
-h1{font:500 clamp(2.8rem,7vw,5rem)/1.04 "Instrument Serif",Georgia,serif;letter-spacing:-.055em;margin:0}
-.summary{margin:.8rem 0 2rem;max-width:58rem}
-.tools{justify-content:flex-start;align-items:end;flex-wrap:wrap;padding:1.15rem 0;border-block:1px solid var(--line)}
+main{padding:clamp(2.1rem,5vw,3.7rem) 0 4rem}
+h1{font:740 clamp(2.5rem,6vw,4.2rem)/1.07 "Inter","Segoe UI",sans-serif;letter-spacing:-.065em;margin:0}
+.summary{margin:.65rem 0 1.6rem;max-width:58rem}
+.tools{justify-content:flex-start;align-items:end;flex-wrap:wrap;padding:.9rem 1.05rem;border:1px solid #fff;border-radius:1.15rem;background:var(--glass);backdrop-filter:blur(15px);box-shadow:var(--shadow)}
 label{display:grid;gap:.25rem;font-size:.81rem;font-weight:650}
 .search{flex:1 1 15rem}
-input,select{min-height:2.75rem;border:1px solid #aabaae;border-radius:.5rem;background:#fff;color:var(--ink);font:inherit;font-size:.94rem;padding:.55rem .75rem}
+input,select{min-height:2.65rem;border:1px solid var(--line);border-radius:.65rem;background:rgba(255,255,255,.8);color:var(--ink);font:inherit;font-size:.9rem;padding:.45rem .72rem}
 input{min-width:0;width:100%}
-:focus-visible{outline:3px solid #aa630b;outline-offset:3px}
+:focus-visible{outline:2px solid #5459c7;outline-offset:3px}
 .count{margin:1.5rem 0 .75rem;color:var(--muted);font-weight:650;font-size:.87rem}
-.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;align-items:start}
-.job,.empty{background:#fff;border:1px solid var(--line);border-radius:.85rem;padding:clamp(1.1rem,3vw,1.65rem);overflow-wrap:anywhere}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.1rem;align-items:start}
+.job,.empty{background:var(--glass);border:1px solid #fff;border-radius:1.2rem;padding:clamp(1.05rem,2.5vw,1.5rem);overflow-wrap:anywhere;box-shadow:var(--shadow)}
+.job{position:relative;isolation:isolate;overflow:hidden;backdrop-filter:blur(14px);--accent:#325dba;--status-bg:#e5edff}
+.job::before{content:"";position:absolute;inset:0 0 auto;height:3px;background:var(--accent)}
+.job[data-status="candidatado"]{--accent:#0a7371;--status-bg:#ddf3ef}
+.job[data-status="entrevista"]{--accent:#7041a1;--status-bg:#f0e7ff}
+.job[data-status="descartada"]{--accent:#b32642;--status-bg:#ffe6ec}
+.status-label{display:inline-block;margin-left:.38rem;padding:.1rem .52rem;border-radius:2rem;background:var(--status-bg);color:var(--accent);font-size:.76rem;font-weight:725;white-space:nowrap}
+.status-track{display:flex;align-items:center;width:max-content;--step-gap:clamp(.8rem,2.15vw,1.6rem);margin:.8rem 0 .82rem;cursor:default}
+.status-track span{position:relative;width:.62rem;height:.62rem;border-radius:50%;background:var(--step,#c4cee1)}
+.status-track span+span{margin-left:var(--step-gap)}
+.status-track span+span::before{content:"";position:absolute;top:calc(50% - 1px);right:100%;width:var(--step-gap);height:2px;background:var(--step,#c4cee1)}
+.status-track span:first-child,.job[data-status="candidatado"] .status-track span:nth-child(2),.job[data-status="entrevista"] .status-track span:nth-child(-n+3),.job[data-status="descartada"] .status-track span{--step:var(--accent)}
 .job-top{align-items:start}
 .company,.meta,.found{margin:0}
 .company{font-size:.9rem;font-weight:650;color:var(--muted)}
-.score{font-weight:710;background:#e3efe6;color:#17533a;padding:.25rem .65rem;border-radius:.45rem;white-space:nowrap}
+.score{font-weight:710;background:#e9edff;color:#363e89;padding:.25rem .6rem;border-radius:.55rem;white-space:nowrap}
 .score small{font-weight:500;font-size:.7rem}
 h2{font:670 1.35rem/1.24 "Inter","Segoe UI",sans-serif;margin:.4rem 0 .5rem;letter-spacing:-.025em}
 h2 a{color:inherit;text-decoration:none}
@@ -42,20 +54,23 @@ a:hover,summary:hover{text-decoration:underline}
 .meta{font-size:.91rem}
 .tags{display:flex;flex-wrap:wrap;gap:.35rem;list-style:none;padding:0;margin:1rem 0}
 .tags:empty{margin:.6rem 0}
-.tags li{background:#f0f3ee;border-radius:1rem;padding:.16rem .6rem;font-size:.78rem}
+.tags li{background:#edf1fb;color:#424f70;border-radius:1rem;padding:.16rem .6rem;font-size:.78rem}
 .actions{border-top:1px solid var(--line);padding-top:.9rem;margin-top:.8rem;align-items:start;flex-wrap:wrap}
-a.form-link{background:var(--pine);color:white;border-radius:.4rem;padding:.28rem .65rem;font-size:.88rem;text-decoration:none}
+a.form-link{display:inline-flex;align-items:center;background:var(--pine);color:white;border-radius:.55rem;padding:.35rem .7rem;font-size:.85rem;text-decoration:none}
+a.form-link:hover{background:#313978}
 .form-note{font-size:.85rem;color:var(--pine);margin:.4rem 0;font-weight:650}
-.coverage{margin:-.8rem 0 1.4rem;overflow:auto}.coverage table{border-collapse:collapse;margin-top:.5rem;font-size:.85rem}
+.coverage{margin:0 0 1rem;padding:.65rem .9rem;border:1px solid #fff;border-radius:.8rem;background:var(--glass);overflow:auto}.coverage table{border-collapse:collapse;margin-top:.5rem;font-size:.85rem}
 .coverage th,.coverage td{text-align:left;padding:.3rem .65rem;border-bottom:1px solid var(--line)}
 details{min-width:0}
 details ul{padding-left:1.2rem;font-size:.88rem}
 details li+li{margin-top:.45rem}
 summary,.open{color:var(--pine);font-weight:650;font-size:.89rem;cursor:pointer}
 .open{flex-shrink:0;text-underline-offset:.2rem}
+.status-feedback{margin:.55rem 0 0;color:#9e2941;font-size:.83rem}
+.status-feedback:empty{display:none}
 .empty{margin:0;color:var(--muted)}
 [hidden]{display:none!important}
-@media(max-width:42rem){.grid{grid-template-columns:1fr}.tools{gap:.6rem}.search{flex-basis:100%}.tools label:not(.search){flex:1;min-width:0}select{width:100%}.bar{gap:.3rem 1rem}}
+@media(max-width:42rem){.grid{grid-template-columns:1fr}.tools{gap:.6rem}.search{flex-basis:100%}.tools label:not(.search){flex:1 1 42%;min-width:0}select{width:100%}.bar{gap:.3rem 1rem}}
 </style>
 </head>
 <body>
@@ -67,7 +82,7 @@ $coverage
 <section aria-label="Filtrar oportunidades" class="tools">
 <label class="search">Buscar no histórico<input type="search" id="search" placeholder="Cargo, empresa ou tecnologia"></label>
 <label>Exibir vagas<select id="period">$last_option<option value="0">Todo o histórico salvo</option><option value="1">Encontradas nas últimas 24 horas</option><option value="7">Encontradas nos últimos 7 dias</option></select></label>
-<label>Inscrição<select id="form-filter"><option value="all">Todos os canais</option><option value="form">Google Forms</option></select></label>
+<label>Inscrição<select id="form-filter"><option value="all">Todos os canais</option><option value="form">Google Forms</option><option value="verified">Google Forms verificados</option></select></label>
 <label>Ordenar por<select id="sort"><option value="priority">Google Forms primeiro</option><option value="time">Mais recentes</option><option value="score">Maior aderência</option></select></label>
 </section>
 <p id="count" class="count" aria-live="polite">$count oportunidade(s)</p>
@@ -80,7 +95,19 @@ const grid = document.querySelector('#grid'), cards = Array.from(grid.children),
 const formFilter = document.querySelector('#form-filter');
 const fold = value => value.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('pt-BR');
 const texts = new Map(cards.map(card => [card, fold(card.textContent)]));
+function expireFormBadges() {
+  let changed = false;
+  for (const card of cards) {
+    if (card.dataset.form === '2' && Number(card.dataset.formUntil) * 1000 <= Date.now()) {
+      card.dataset.form = '1';
+      card.querySelector('.form-note').append(' · precisa ser reconfirmado');
+      changed = true;
+    }
+  }
+  return changed;
+}
 function update() {
+  expireFormBadges();
   const floor = Number(period.value) ? Date.now()/1000 - Number(period.value)*86400 : 0;
   const term = fold(search.value.trim());
   let count = 0;
@@ -92,7 +119,8 @@ function update() {
   });
   for (const card of cards) {
     card.hidden = (period.value === 'last' && card.dataset.lastHunt !== '1') || Number(card.dataset.time) < floor ||
-      !texts.get(card).includes(term) || (formFilter.value === 'form' && card.dataset.form !== '1');
+      !texts.get(card).includes(term) || (formFilter.value === 'form' && card.dataset.form === '0') ||
+      (formFilter.value === 'verified' && card.dataset.form !== '2');
     if (!card.hidden) count++;
     grid.append(card);
   }
@@ -105,6 +133,9 @@ period.addEventListener('change',update);
 formFilter.addEventListener('change',update);
 sort.addEventListener('change',update);
 update();
+setInterval(() => {
+  if (expireFormBadges()) formFilter.dispatchEvent(new Event('change'));
+}, 60000);
 </script>
 </body>
 </html>

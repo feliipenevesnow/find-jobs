@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -7,8 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from src.core.config import AiBudget, Settings
-from src.core.forms import application_form
-from src.core.models import Analysis, Decision, JobPosting, Status, canonical_url, normalized
+from src.core.forms import application_form, google_form_url
+from src.core.models import STATUS_LABELS, Analysis, Decision, JobPosting, Status, canonical_url, normalized
 from src.filters.profile import read_profile
 from src.filters.rules import evaluate_application
 from src.filters.workplace import available_from_brazil, workplace
@@ -84,6 +85,13 @@ class Repository:
                 else:
                     self.db.execute("UPDATE jobs SET url=? WHERE id=?", (url, row["id"]))
             self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_url_unique ON jobs(url)")
+            if not self.db.execute("PRAGMA user_version").fetchone()[0]:
+                self.db.execute("UPDATE jobs SET status='nova' WHERE status='salva'")
+                for row in self.db.execute("SELECT id,posting FROM jobs WHERE json_extract(posting,'$.form_url') IS NOT NULL"):
+                    job = JobPosting.model_validate_json(row["posting"])
+                    self.db.executemany("INSERT OR IGNORE INTO aliases VALUES(?,?,?)",
+                                        [(key, row["id"], job.source) for key in self.form_aliases(job)])
+                self.db.execute("PRAGMA user_version=1")
 
     @classmethod
     def for_settings(cls, settings: Settings, preview: bool = False) -> "Repository":
@@ -170,12 +178,17 @@ class Repository:
                                (time.time() - 86400,)).fetchone()
 
     @staticmethod
+    def form_aliases(job: JobPosting) -> list[str]:
+        title = re.sub(r"^(?:(?:formulario de |processo seletivo |candidatura |inscricao |para |vaga |de |application for )+)", "",
+                       normalized(job.title))
+        return ["form:" + link + "|" + title for link in dict.fromkeys((job.form_url, job.form_listed_url)) if link]
+
+    @staticmethod
     def aliases(job: JobPosting) -> list[str]:
         keys = ["url:" + job.url, "id:" + job.id_hash]
         if job.location:
             keys.append("location:" + job.id_hash + "|" + normalized(job.location))
-        if job.form_url:
-            keys.append("form:" + job.form_url + "|" + normalized(job.title))
+        keys.extend(Repository.form_aliases(job))
         return keys
 
     def lookup(self, job: JobPosting):
@@ -195,7 +208,7 @@ class Repository:
                 continue
             other = JobPosting.model_validate_json(row["posting"])
             # Duas requisições da mesma empresa podem ter título idêntico em locais diferentes.
-            same_form = job.form_url and job.form_url == other.form_url and (
+            same_form = set(self.form_aliases(job)).intersection(self.form_aliases(other)) and (
                 not job.company or not other.company or normalized(job.company) == normalized(other.company))
             if same_form or (job.id_hash == other.id_hash and other.source != job.source and
                              (not other.location or not job.location or normalized(other.location) == normalized(job.location))):
@@ -218,7 +231,14 @@ class Repository:
                 delivery = "filtered"
                 was_approved = False
             else:
+                bare_form = bool(google_form_url(job.url))
+                # Um link de resposta não substitui o contexto do anúncio correspondente.
+                if bare_form:
+                    matches.sort(key=lambda row: bool(google_form_url(JobPosting.model_validate_json(row["posting"]).url)))
                 keep = matches[0]
+                previous = JobPosting.model_validate_json(keep["posting"])
+                same_form = bool(set(self.form_aliases(job)).intersection(self.form_aliases(previous)))
+                prefer_ad = same_form and not bare_form and bool(google_form_url(previous.url))
                 job_id, delivery = keep["id"], keep["delivery"]
                 was_approved = keep["eligible_at"] is not None
                 # Uma URL antes anônima pode ganhar empresa e unir dois registros sem duplicar links.
@@ -241,12 +261,13 @@ class Repository:
                 "INSERT OR IGNORE INTO aliases VALUES(?,?,?)",
                 [(key, job_id, job.source) for key in self.aliases(job)],
             )
+            if matches and bare_form and same_form and not google_form_url(previous.url):
+                return job_id
             if was_approved:
                 # Vaga já aprovada e salva nunca é apagada do histórico em buscas futuras.
                 if decision.eligible:
-                    previous = JobPosting.model_validate_json(keep["posting"])
                     previous_decision = Decision.model_validate_json(keep["decision"])
-                    if (previous.url != job.url and previous.active_form and not job.active_form
+                    if (not prefer_ad and previous.url != job.url and previous.active_form and not job.active_form
                             and previous_decision.eligible):
                         return job_id
                     inputs = {"title", "level", "description", "location", "workplace", "is_remote", "form_details"}
@@ -259,10 +280,10 @@ class Repository:
                         "UPDATE jobs SET posting=?, decision=?, delivery=? WHERE id=?",
                         (job.model_dump_json(), decision.model_dump_json(), approved_state, job_id),
                     )
-                elif (keep["exact_url"] or keep["url"] == job.url) and (workplace(job.profile_details)[0] in ("onsite", "hybrid")
+                elif prefer_ad or ((keep["exact_url"] or keep["url"] == job.url) and (workplace(job.profile_details)[0] in ("onsite", "hybrid")
                                             or not available_from_brazil(job.profile_details)
                                             or job.form_status in ("closed", "unrelated")
-                                            or (job.form_checked_at and not keep_approved)):
+                                            or (job.form_checked_at and not keep_approved))):
                     # Uma nova leitura pode mudar a modalidade, o nível ou o destino da candidatura.
                     self.db.execute("UPDATE jobs SET posting=?, decision=? WHERE id=?",
                                     (job.model_dump_json(), decision.model_dump_json(), job_id))
@@ -305,6 +326,11 @@ class Repository:
     def last_hunt(self):
         return self.db.execute("SELECT * FROM hunts ORDER BY id DESC LIMIT 1").fetchone()
 
+    @staticmethod
+    def hunt_complete(run) -> bool:
+        return bool(run and run["sources_ok"] and run["sources_ok"] == run["sources_total"]
+                    and not any(s.get("queries_failed") for s in json.loads(run["source_stats"])))
+
     def checkpoint(self, source: str) -> datetime | None:
         row = self.db.execute("SELECT completed_at FROM checkpoints WHERE source=?", (source,)).fetchone()
         return datetime.fromisoformat(row[0]) if row else None
@@ -324,14 +350,14 @@ class Repository:
         if result_ids is not None:
             period, param = "id IN (SELECT value FROM json_each(?))", json.dumps(sorted(result_ids))
         return self.db.execute(f"""SELECT * FROM jobs WHERE delivery='pending' AND {period}
-                                  AND status IN ('nova','salva')
+                                  AND status='nova'
                                   ORDER BY (json_extract(posting,'$.form_url') IS NOT NULL
                                             AND coalesce(json_extract(posting,'$.form_status'),'listed') IN ('open','listed')) DESC,
                                   json_extract(decision,'$.score') DESC, eligible_at DESC, id""",
                                (param,)).fetchall()
 
     def forms_due(self, cutoff: datetime, checked_before: datetime, limit: int):
-        return self.db.execute("""SELECT * FROM jobs WHERE eligible_at>=? AND status IN ('nova','salva')
+        return self.db.execute("""SELECT * FROM jobs WHERE eligible_at>=? AND status!='descartada'
                                   AND json_extract(posting,'$.form_url') IS NOT NULL
                                   AND coalesce(json_extract(posting,'$.form_status'),'listed') IN ('open','listed')
                                   AND coalesce(json_extract(posting,'$.form_checked_at'),'') < ?
@@ -342,7 +368,7 @@ class Repository:
         # Se o processo cair após a requisição, a próxima rodada evita um segundo envio.
         with self.db:
             return self.db.execute("""UPDATE jobs SET delivery='uncertain' WHERE id=?
-                                      AND delivery='pending' AND status IN ('nova','salva')""", (job_id,)).rowcount == 1
+                                      AND delivery='pending' AND status='nova'""", (job_id,)).rowcount == 1
 
     def delivered(self, job_id: int):
         with self.db:
@@ -355,6 +381,8 @@ class Repository:
                                    (job_id,)).rowcount == 1
 
     def set_status(self, job_id: int, status: Status) -> bool:
+        if status not in STATUS_LABELS:
+            return False
         with self.db:
             return self.db.execute("UPDATE jobs SET status=? WHERE id=?", (status, job_id)).rowcount == 1
 

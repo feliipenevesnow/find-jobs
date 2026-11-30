@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -12,14 +13,14 @@ from src.collectors.base import Context
 from src.collectors.careers import Amazon, Ashby, Greenhouse, Himalayas, ProgramaThor, WeWorkRemotely
 from src.collectors.community import Communities
 from src.collectors.github import Github
-from src.collectors.google_forms import read_form
+from src.collectors.google_forms import different_form_role, read_form
 from src.collectors.gupy import Gupy
 from src.collectors.hackernews import HackerNews
 from src.collectors.jobspy import JobSpy
 from src.collectors.portals import HtmlBoard, Nube
 from src.collectors.web import WebSearch
 from src.core.config import Settings
-from src.core.forms import application_form, google_form_url
+from src.core.forms import AUXILIARY_FORM, application_closed, application_form, google_form_url
 from src.core.models import Decision, JobPosting, plain
 from src.filters.ai import PRIORITY, assess
 from src.filters.profile import read_profile
@@ -31,6 +32,12 @@ COLLECTORS = {"gupy": Gupy, "github": Github, "linkedin": JobSpy, "indeed": JobS
               "greenhouse": Greenhouse, "ashby": Ashby, "himalayas": Himalayas,
               "comunidades": Communities, "web": WebSearch, "hackernews": HackerNews, "weworkremotely": WeWorkRemotely}
 log = logging.getLogger("busca")
+FORM_LABELS = {
+    "listed": "Formulário não verificado",
+    "closed": "Formulário ou prazo encerrado",
+    "unrelated": "Vaga de desenvolvimento não confirmada no formulário",
+    "auxiliary": "Formulário auxiliar",
+}
 
 
 def print_evidence(console: Console, decision: Decision):
@@ -48,6 +55,10 @@ def print_ai_usage(console: Console, repo: Repository, settings: Settings):
 
 async def verify_form(job, ctx, checks, repo):
     link = job.form_url
+    if application_closed(job.description, ctx.now):
+        job.form_status, job.form_checked_at = "closed", ctx.now
+        return
+    previous_details = job.form_details
     if link not in checks:
         checks[link] = asyncio.create_task(read_form(ctx.client, link, ctx.settings.roles))
     form = await checks[link]
@@ -55,16 +66,26 @@ async def verify_form(job, ctx, checks, repo):
     job.form_listed_url = job.form_listed_url or link
     job.form_url, job.form_status, job.form_details = form.url, form.status, form.details
     job.form_checked_at = datetime.now(timezone.utc)
-    if form.status == "listed":
+    direct = bool(google_form_url(job.url))
+    if not direct and form.job_opening and form.details and different_form_role(job.title, form.details.title):
+        job.form_status = "unrelated"
+    if form.status == "open" and form.details and not (form.job_opening or form.recruitment):
+        job.form_status = "unrelated" if direct else "listed"
+    if (form.status in ("listed", "closed") and previous_details
+            and AUXILIARY_FORM.search(plain(previous_details.title))):
+        job.form_status = "auxiliary"
+    if job.form_status == "listed":
         for row in repo.lookup(job):
             previous = JobPosting.model_validate_json(row["posting"])
             if previous.form_url and link in (previous.form_url, previous.form_listed_url or application_form(previous.description)):
                 job.form_url, job.form_details = previous.form_url, previous.form_details
-                if previous.form_status in ("closed", "unrelated"):
+                if previous.form_status in ("closed", "unrelated", "auxiliary"):
                     job.form_status = previous.form_status
+                elif previous.form_details and AUXILIARY_FORM.search(plain(previous.form_details.title)):
+                    job.form_status = "auxiliary"
                 break
-    if job.source == "web" and google_form_url(job.url) and form.status == "open":
-        if form.job_opening:
+    if direct and form.status == "open":
+        if form.job_opening and form.details:
             job.title, job.description = form.details.title, form.details.description
         else:
             job.form_status = "unrelated"
@@ -74,7 +95,7 @@ async def refresh_saved_forms(ctx, repo, checks, records=None):
     for row in repo.forms_due(ctx.form_cutoff, ctx.now - timedelta(hours=12), ctx.settings.results_per_search):
         job = JobPosting.model_validate_json(row["posting"])
         await verify_form(job, ctx, checks, repo)
-        repo.record(job, evaluate_application(job, ctx.settings, records), ctx.now)
+        repo.record(job, evaluate_application(job, ctx.settings, records, now=ctx.now), ctx.now)
 
 
 async def review_finalists(client, candidates, provider, resume, repo, settings, dry):
@@ -118,6 +139,7 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
             count = 0
             accepted = set()
             forms = set()
+            form_results = {}
             async for job in collector.collect():
                 count += 1
                 observed = datetime.now(timezone.utc)
@@ -136,15 +158,39 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
                 decision = evaluate(job, settings, ctx.cutoff, observed, ctx.last_nube, records,
                                     first_seen=first_seen, form_cutoff=ctx.form_cutoff)
                 job_id = repo.record(job, decision, observed, keep_approved=decision.reason in TIME_FILTERS)
+                if decision.eligible and google_form_url(job.url):
+                    saved = repo.db.execute("SELECT posting,decision,collected_at FROM jobs WHERE id=?", (job_id,)).fetchone()
+                    original = JobPosting.model_validate_json(saved["posting"])
+                    if original.url != job.url:
+                        job = original
+                        decision = Decision.model_validate_json(saved["decision"])
+                        if decision.eligible:
+                            decision = evaluate(job, settings, ctx.cutoff, observed, ctx.last_nube, records,
+                                                first_seen=datetime.fromisoformat(saved["collected_at"]), form_cutoff=ctx.form_cutoff)
                 if decision.eligible:
                     candidate_ids.add(job_id)
                     accepted.add(job_id)
-                    if job.active_form:
+                    if job.verified_form:
                         forms.add(job_id)
+                if job.form_url:
+                    reason = "" if job.verified_form and decision.eligible else (
+                        FORM_LABELS.get(job.form_status, "Formulário não verificado")
+                        if decision.eligible or job.form_status == "auxiliary" else decision.reason
+                    )
+                    form_results[job.url] = (bool(job.verified_form), reason)
             if collector.name == "nube" and collector.successes and not collector.errors:
                 repo.complete("nube", now)
-            return {"source": collector.name, "read": count, "approved": len(accepted), "forms": len(forms),
-                    "queries_ok": collector.successes, "errors": collector.errors}
+            discarded = getattr(collector, "form_discards", {})
+            reasons = Counter(FORM_LABELS[status] for status in discarded.values())
+            reasons.update(reason for _, reason in form_results.values() if reason)
+            stat = {"source": collector.name, "read": count, "approved": len(accepted), "forms": len(forms),
+                    "forms_found": len(form_results) + len(discarded),
+                    "forms_open": sum(verified for verified, _ in form_results.values()),
+                    "form_reasons": dict(reasons), "queries_ok": collector.successes,
+                    "queries_failed": collector.failed_queries, "errors": collector.errors}
+            if isinstance(collector, WebSearch):
+                stat.update(index_results=collector.index_results, pages_read=collector.pages_read)
+            return stat
 
         stats = await asyncio.gather(*(ingest(c) for c in sources))
         await refresh_saved_forms(ctx, repo, form_checks, records)
@@ -155,10 +201,17 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
                 if row and (decision := Decision.model_validate_json(row["decision"])).eligible:
                     candidates.append((JobPosting.model_validate_json(row["posting"]), decision))
             await review_finalists(private, candidates, provider, resume, repo, settings, dry)
-        summary = Table("Fonte", "Lidas", "Aprovadas", "Com Forms", "Erros", header_style="cyan", expand=False)
+        summary = Table("Fonte", "Lidas", "Aprovadas", "Forms encontrados", "Verificados abertos",
+                        "Forms aprovados", "Erros", header_style="cyan", expand=False)
         for stat in stats:
-            summary.add_row(stat["source"], *(str(stat[key]) for key in ("read", "approved", "forms", "errors")))
+            summary.add_row(stat["source"], *(str(stat[key]) for key in
+                            ("read", "approved", "forms_found", "forms_open", "forms", "errors")))
         console.print(summary)
+        form_reasons = Counter()
+        for stat in stats:
+            form_reasons.update(stat["form_reasons"])
+        for reason, count in form_reasons.most_common():
+            console.print(Text(f"  Forms · {reason} · {count}"))
         successful = sum(bool(source.successes) for source in sources)
         result_ids = None if extend_forms else candidate_ids
         if not dry:
@@ -179,7 +232,8 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
             console.print(Text(f"#{row['id']}  {decision.score:.1f}/10  {job.title}  ·  {job.company or job.source}", style="bold"))
             console.print(Text(f"  {job.source}  ·  {job.url}", style="cyan"))
             if job.active_form:
-                console.print(Text(f"  Candidatura por Google Forms · {job.active_form}", style="green"))
+                label = "Candidatura verificada" if job.verified_form else "Formulário indicado no anúncio"
+                console.print(Text(f"  {label} · {job.active_form}", style="green"))
             if decision.skills:
                 console.print(Text("  Tecnologias em comum: " + ", ".join(decision.skills)))
             print_evidence(console, decision)

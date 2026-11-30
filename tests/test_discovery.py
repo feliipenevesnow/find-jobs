@@ -103,6 +103,34 @@ def test_discovery_reads_original_and_can_fall_back_to_rss(settings, now, monkey
     assert not evaluate_fit(jobs[1], settings).eligible
 
 
+def test_web_reads_ad_with_weak_snippet_and_visible_publication_date(settings, now, monkeypatch):
+    from src.collectors import web
+
+    form = "https://forms.gle/Acme123"
+    ad = "https://company.test/jobs/123"
+    ctx = Context(settings, now, 36, None, set(), None)
+    collector = WebSearch("web", ctx)
+
+    async def results(query):
+        return [(ad, "Acme · Saiba mais")]
+
+    async def page(client, url):
+        return url, BeautifulSoup(
+            f'<main><article><h1>Dev Júnior</h1><p>100% remoto.</p>'
+            f'<p>Como se candidatar: <a href="{form}">Formulário</a></p></article>'
+            f'<aside><dl><dt>Posted</dt><dd>Jul 04, 2020</dd></dl></aside></main>', "html.parser"
+        )
+
+    async def collect():
+        return [job async for job in collector.fetch("vaga")]
+
+    monkeypatch.setattr(collector, "results", results)
+    monkeypatch.setattr(web, "public_page", page)
+    job, = asyncio.run(collect())
+    assert job.url == ad and job.form_url == form
+    assert job.published_at.date().isoformat() == "2020-07-04"
+
+
 def test_direct_form_requires_open_recruitment_and_modality_in_header(settings, now):
     ctx = Context(settings, now, 36, None, set(), None)
     url = "https://docs.google.com/forms/d/e/abc/viewform"

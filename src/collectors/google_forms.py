@@ -7,10 +7,10 @@ from urllib.parse import urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
-from src.collectors.base import BR, meta
+from src.collectors.base import meta
 from src.collectors.community import announcement_title
 from src.collectors.public_page import public_page
-from src.core.forms import google_form_url
+from src.core.forms import AUXILIARY_FORM, application_closed, google_form_url
 from src.core.models import FormDetails, FormStatus, JobPosting, plain
 from src.filters.rules import contains_any
 
@@ -22,6 +22,18 @@ NON_JOB = re.compile(r"\b(pesquisa(?! e desenvolvimento)|survey|workshop|curso (
                      r"encuesta|mentoria|briefing)\b")
 ROLE_FIELD = re.compile(r"^(?:cargo|job title|titulo da vaga)\s*:\s*(.+)$", re.M)
 CLOSED = re.compile(r"nao (?:esta |esta mais |esta mais a |aceita mais |esta aceitando mais |e mais )?(?:aceitando |a aceitar |recebendo |aceit[ao]s? )?(?:mais )?respostas|no longer (?:accepting|taking) responses|inscricoes encerradas")
+SPECIALTIES = {
+    "frontend": re.compile(r"\b(?:front[\s-]?end|full[\s-]?stack)\b"),
+    "backend": re.compile(r"\b(?:back[\s-]?end|full[\s-]?stack)\b"),
+    "mobile": re.compile(r"\b(?:mobile|android|ios)\b"),
+}
+
+
+def different_form_role(ad_title: str, form_title: str) -> bool:
+    ad, form = plain(ad_title), plain(form_title)
+    ad_roles = {role for role, pattern in SPECIALTIES.items() if pattern.search(ad)}
+    form_roles = {role for role, pattern in SPECIALTIES.items() if pattern.search(form)}
+    return bool(ad_roles and form_roles and ad_roles.isdisjoint(form_roles))
 
 
 @dataclass(frozen=True)
@@ -30,6 +42,7 @@ class FormInspection:
     status: FormStatus
     details: FormDetails | None = None
     job_opening: bool = False
+    recruitment: bool = False
 
     def posting(self) -> JobPosting | None:
         if not self.job_opening or self.status != "open" or not self.details:
@@ -38,31 +51,25 @@ class FormInspection:
                           form_url=self.url, form_status=self.status, form_details=self.details, precision="first_seen")
 
 
-def form_state(soup: BeautifulSoup) -> FormStatus:
+def form_state(soup: BeautifulSoup, now: datetime | None = None) -> FormStatus:
     text = plain(soup.get_text(" ", strip=True))
-    if CLOSED.search(text):
+    if CLOSED.search(text) or application_closed(text, now):
         return "closed"
-    deadline = re.search(r"\b(?:inscricoes|candidaturas|prazo)(?: abertas?)?\s*(?:ate|:)\s*(\d{2}/\d{2}/\d{4})\b", text)
-    if deadline:
-        try:
-            if datetime.strptime(deadline[1], "%d/%m/%Y").date() < datetime.now(BR).date():
-                return "closed"
-        except ValueError:
-            pass
     return "open" if soup.select_one('form[action*="/formResponse"]') else "listed"
 
 
-def inspect_page(url: str, soup: BeautifulSoup, roles: list[str]) -> FormInspection:
-    status = form_state(soup)
-    if status != "open":
-        return FormInspection(url, status)
+def inspect_page(url: str, soup: BeautifulSoup, roles: list[str], now: datetime | None = None) -> FormInspection:
     heading = soup.select_one('[role="heading"][aria-level="1"], h1, .freebirdFormviewerViewHeaderTitle') or soup.title
     title = meta(soup, "og:title") or (heading.get_text(" ", strip=True) if heading else "")
     title = re.sub(r"\s*[-–]\s*Google (?:Forms|Formulários)$", "", title, flags=re.I).strip()
     intro = soup.select_one(".freebirdFormviewerViewHeaderDescription, .cBGGJ")
     description = (intro.get_text("\n", strip=True) if intro else "") or meta(soup, "og:description")
-    if NON_JOB.search(plain(title)) or NON_JOB.match(plain(description).lstrip()):
-        return FormInspection(url, "unrelated")
+    if (AUXILIARY_FORM.search(plain(title)) or AUXILIARY_FORM.match(plain(description).lstrip())
+            or NON_JOB.search(plain(title)) or NON_JOB.match(plain(description).lstrip())):
+        return FormInspection(url, "auxiliary")
+    status = form_state(soup, now)
+    if status != "open":
+        return FormInspection(url, status)
 
     # As respostas oferecidas ao candidato e perguntas sobre preferências não descrevem o cargo.
     if title.endswith("?"):
@@ -81,7 +88,19 @@ def inspect_page(url: str, soup: BeautifulSoup, roles: list[str]) -> FormInspect
     hiring = bool(HIRING.search(plain(header)) or recruitment_field)
     label = f"{title} — {role}" if title and role and role != title else (role or title)
     details = FormDetails(title=label, description=header)
-    return FormInspection(url, "open", details, job_opening=bool(role and hiring))
+    return FormInspection(url, "open", details, job_opening=bool(role and hiring), recruitment=hiring)
+
+
+def inspect_response(link: str, final: str, soup: BeautifulSoup, roles: list[str],
+                     now: datetime | None = None) -> FormInspection:
+    dest = urlsplit(final)
+    if dest.hostname == "docs.google.com":
+        if dest.path.rstrip("/").endswith("/closedform"):
+            inspection = inspect_page(link, soup, roles, now)
+            return inspection if inspection.status == "auxiliary" else FormInspection(link, "closed")
+        if canonical := google_form_url(final):
+            return inspect_page(canonical, soup, roles, now)
+    return FormInspection(link, "listed")
 
 
 async def read_form(client: httpx.AsyncClient, url: str, roles: list[str]) -> FormInspection:
@@ -90,11 +109,7 @@ async def read_form(client: httpx.AsyncClient, url: str, roles: list[str]) -> Fo
         raise ValueError("Use um link de resposta do Google Forms em forms.gle ou docs.google.com/forms.")
     try:
         final, soup = await public_page(client, link)
-        dest = urlsplit(final)
-        if dest.hostname == "docs.google.com" and dest.path.rstrip("/").endswith("/closedform"):
-            return FormInspection(link, "closed")
-        if dest.hostname == "docs.google.com" and (canonical := google_form_url(final)):
-            return inspect_page(canonical, soup, roles)
+        return inspect_response(link, final, soup, roles)
     except httpx.HTTPStatusError as error:
         if error.response.status_code in (404, 410):
             return FormInspection(link, "closed")

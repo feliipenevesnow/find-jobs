@@ -6,16 +6,14 @@ from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
 
 from src.core.config import Settings
-from src.core.forms import google_form_url
+from src.core.forms import BR, google_form_url
 from src.core.models import JobPosting, Precision
 
-BR = ZoneInfo("America/Sao_Paulo")
 log = logging.getLogger("coleta")
 
 
@@ -80,6 +78,7 @@ class BaseCollector(ABC):
         self.ctx = ctx
         self.errors = 0
         self.successes = 0
+        self.failed_queries = 0
 
     @abstractmethod
     def queries(self) -> Iterable[str]:
@@ -96,6 +95,7 @@ class BaseCollector(ABC):
                     yield job
                 self.successes += 1
             except Exception as error:
+                self.failed_queries += 1
                 self.errors += 1
                 log.warning("%s · %s · %s", self.name, query, safe_error(error))
 
