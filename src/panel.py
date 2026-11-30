@@ -17,6 +17,26 @@ SOURCE_NAMES = {"amazon": "Amazon Careers", "ashby": "Ashby", "greenhouse": "Gre
                 "weworkremotely": "We Work Remotely", "comunidades": "Comunidades no Telegram", "hackernews": "Hacker News",
                 "web": "Busca na web", "programathor": "ProgramaThor", "gupy": "Gupy", "github": "GitHub", "linkedin": "LinkedIn",
                 "indeed": "Indeed", "infojobs": "InfoJobs", "vagascom": "Vagas.com", "nube": "Nube"}
+TRACK_STAGES = ("nova", "candidatado", "entrevista", "case", "segunda_entrevista", "contratado")
+STAGE_DATES = {"entrevista_em": "Entrevista", "case_em": "Case", "segunda_entrevista_em": "Segunda entrevista"}
+
+
+def process_summary(progress: dict, status: str) -> str:
+    items = []
+    for field, label in STAGE_DATES.items():
+        if value := progress.get(field):
+            try:
+                day = calendar_day.fromisoformat(value)
+            except (TypeError, ValueError):
+                continue
+            items.append(f'<li><strong>{escape(label)}</strong> <time datetime="{day.isoformat()}">{day:%d/%m/%Y}</time></li>')
+    if status == "reprovada":
+        stage = STATUS_LABELS.get(progress.get("etapa_reprovacao"), "")
+        if stage:
+            items.append(f'<li class="rejection-stage"><strong>Reprovação</strong> {escape(stage)}</li>')
+        if reason := progress.get("motivo_reprovacao"):
+            items.append(f'<li class="rejection-reason"><strong>Motivo</strong> {escape(reason)}</li>')
+    return "".join(items)
 
 
 def deadline_timestamp(description: str) -> int:
@@ -99,21 +119,52 @@ def card(row, *, in_last_hunt: bool = False) -> str:
         timing = ""
     status = row["status"] if row["status"] in STATUS_LABELS else "nova"
     status_label = STATUS_LABELS[status]
-    steps = "".join(f'<span title="{label}"></span>' for label in STATUS_LABELS.values())
+    raw_progress = json.loads(row["progress"] or "{}") if "progress" in row.keys() else {}
+    progress = raw_progress if isinstance(raw_progress, dict) else {}
+    failure_stage = progress.get("etapa_reprovacao") if status == "reprovada" else None
+    if failure_stage not in STATUS_LABELS:
+        failure_stage = None
+    stages = tuple(stage for stage in TRACK_STAGES if stage in STATUS_LABELS)
+    current = failure_stage if status == "reprovada" else status
+    step_index = stages.index(current) if current in stages else -1
+    steps = "".join(
+        f'<span data-stage="{stage}" title="{escape(STATUS_LABELS[stage], quote=True)}"'
+        f'{(" data-filled" if i <= step_index else "")}'
+        f'{(" data-failed" if stage == failure_stage else "")}></span>'
+        for i, stage in enumerate(stages)
+    )
+    track_label = (f"Reprovação na etapa {STATUS_LABELS[failure_stage]}"
+                   if failure_stage else f"Etapa: {status_label}")
+    timeline = process_summary(progress, status)
+    description = (job.full_description.strip() or job.description.strip()).replace("\r\n", "\n").replace("\r", "\n")
+    description_class = "job-description" if description else "job-description job-description-empty"
+    description_text = escape(description or "Descrição indisponível nesta fonte. Consulte o anúncio original.")
     return f"""<article class="job" data-url="{link}" data-status="{status}" data-time="{int(date.timestamp())}" data-score="{decision.score}" data-form="{form}" data-form-until="{verified_until}" data-form-deadline="{form_deadline}" data-application-deadline="{ad_deadline}" data-last-hunt="{int(in_last_hunt)}">
       <div class="job-top"><p class="company">{company}</p><span class="score" aria-label="Aderência {score} de 10">{score}<small>/10</small></span></div>
       <h2>{headline}</h2>
       <p class="meta">{escape(location)} · {escape(SOURCE_NAMES.get(job.source, job.source))}
-      <span class="status-label">{status_label}</span></p>
-      <div class="status-track" role="img" aria-label="Etapa: {status_label}">{steps}</div>
+      <span class="status-label">{escape(status_label)}</span></p>
+      <div class="status-track" role="img" aria-label="{escape(track_label, quote=True)}">{steps}</div>
+      <ul class="process-preview"{"" if timeline else " hidden"}>{timeline}</ul>
       {form_note}
       <ul class="tags">{tags}</ul>
       <p class="found">Encontrada em {date:%d/%m/%Y às %H:%M}{timing}</p>
-      <div class="actions"><details><summary>Ver avaliação</summary><ul>{details}</ul></details>
+      <div class="card-disclosures">
+        <details><summary>Ver avaliação</summary><ul>{details}</ul></details>
+        <details><summary>Ler descrição</summary><div class="{description_class}">{description_text}</div></details>
+      </div>
+      <div class="actions">
       {form_link}
       {application_link}
       {open_link}</div>
     </article>"""
+
+
+def _panel_sort_key(row):
+    posting = JobPosting.model_validate_json(row["posting"])
+    decision = Decision.model_validate_json(row["decision"])
+    form_rank = 2 if posting.verified_form else int(bool(posting.active_form))
+    return (row["status"] == "descartada", -form_rank, -decision.score)
 
 
 def write_panel(repo: Repository, directory: Path, settings: Settings | None = None) -> Path:
@@ -122,8 +173,8 @@ def write_panel(repo: Repository, directory: Path, settings: Settings | None = N
     with repo.db:
         repo.db.execute("BEGIN")
         run = repo.last_hunt()
-        rows = list(repo.visible_approved(settings.remote if settings else True))
-        rows.sort(key=lambda row: not bool(JobPosting.model_validate_json(row["posting"]).active_form))
+        rows = list(repo.panel_jobs(settings.remote if settings else True))
+        rows.sort(key=_panel_sort_key)
         last_ids = set(json.loads(run["result_ids"])) if run and run["result_ids"] is not None else None
         cards = [card(row, in_last_hunt=last_ids is not None and row["id"] in last_ids) for row in rows]
     coverage = ""
@@ -171,6 +222,8 @@ def write_panel(repo: Repository, directory: Path, settings: Settings | None = N
     last_option = f'<option value="last" selected>Última busca ({run["hours"]} h)</option>' if last_ids is not None else ""
     html = template.substitute(updated=updated, summary=summary, coverage=coverage, empty=empty,
                                last_option=last_option, cards="\n".join(cards),
+                               status_options="".join(f'<option value="{key}">{escape(label)}</option>'
+                                                      for key, label in STATUS_LABELS.items()),
                                count=len(cards), no_cards="" if not cards else "hidden")
     out = NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False)
     tmp = Path(out.name)

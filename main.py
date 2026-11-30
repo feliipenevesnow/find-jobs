@@ -23,7 +23,7 @@ from rich.text import Text
 from src.collectors.google_forms import read_form
 from src.core.config import MAX_SEARCH_HOURS, Settings
 from src.core.hunt import hunt, print_ai_usage, print_evidence
-from src.core.models import STATUS_LABELS, JobDetails, JobPosting, normalized
+from src.core.models import REJECTION_STAGES, STATUS_LABELS, CandidacyProgress, JobDetails, JobPosting, normalized
 from src.filters.profile import read_profile
 from src.filters.rules import evaluate_fit
 from src.panel import write_panel
@@ -31,6 +31,28 @@ from src.storage.repository import Repository
 
 ROOT = Path(__file__).resolve().parent
 STATUSES = tuple(STATUS_LABELS)
+STAGE_DATE_LABELS = (
+    ("entrevista_em", "Entrevista"),
+    ("case_em", "Case"),
+    ("segunda_entrevista_em", "Segunda entrevista"),
+)
+
+
+def format_candidacy(status: str, progress: CandidacyProgress) -> str:
+    label = STATUS_LABELS.get(status, status)
+    if status == "reprovada" and progress.etapa_reprovacao:
+        stage = STATUS_LABELS.get(progress.etapa_reprovacao, progress.etapa_reprovacao)
+        label = f"{label} ({stage})"
+    lines = [label]
+    for field, field_label in STAGE_DATE_LABELS:
+        if day := getattr(progress, field):
+            lines.append(f"{field_label}: {day:%d/%m/%Y}")
+    if status == "reprovada" and progress.motivo_reprovacao:
+        reason = progress.motivo_reprovacao
+        if len(reason) > 80:
+            reason = reason[:79].rstrip() + "…"
+        lines.append(f"Motivo: {reason}")
+    return "\n".join(lines)
 
 
 def review_text(path: Path, settings: Settings, console: Console) -> None:
@@ -119,18 +141,29 @@ def main() -> int:
     mode.add_argument("--alarme", choices=("manha", "noite"), help="Executar janela automática da manhã (dia anterior) ou noite (dia atual)")
     mode.add_argument("--painel", action="store_true", help="Gerar o painel com o histórico já salvo")
     parser.add_argument("--abrir", action="store_true", help="Abrir o painel no navegador ao concluir")
-    mode.add_argument("--list", action="store_true", help="Mostrar as últimas 50 oportunidades aprovadas")
+    mode.add_argument("--list", action="store_true", help="Mostrar as últimas 50 oportunidades aprovadas ou acompanhadas")
     mode.add_argument("--uso-ia", action="store_true", help="Mostrar chamadas e tokens das últimas 24 horas neste computador")
     mode.add_argument("--avaliar-arquivo", type=Path, metavar="VAGA.txt", help="Conferir perfil e evidências para um anúncio em texto, localmente")
     mode.add_argument("--avaliar-formulario", metavar="URL", help="Conferir pelo link público o cargo e a compatibilidade com o perfil")
     mode.add_argument("--status", nargs=2, metavar=("ID", "STATUS"), help="Atualizar a candidatura pelo ID numérico")
+    parser.add_argument("--entrevista-em", metavar="AAAA-MM-DD", help="Data da entrevista com --status")
+    parser.add_argument("--case-em", metavar="AAAA-MM-DD", help="Data do case com --status")
+    parser.add_argument("--segunda-entrevista-em", metavar="AAAA-MM-DD", help="Data da segunda entrevista com --status")
+    parser.add_argument("--etapa-reprovacao", choices=REJECTION_STAGES,
+                        help="Etapa em que a candidatura foi reprovada, com --status")
+    parser.add_argument("--motivo-reprovacao", help="Motivo da reprovação com --status")
     args = parser.parse_args()
+    changes = {field: value or None for field in CandidacyProgress.model_fields
+               if (value := getattr(args, field)) is not None}
+    if changes and not args.status:
+        parser.error("Os detalhes da candidatura acompanham --status.")
     if (args.hours is not None or args.escolher_periodo) and (
             args.alarme or args.painel or args.list or args.uso_ia or args.avaliar_arquivo or args.avaliar_formulario or args.status):
         parser.error("A escolha do período acompanha uma coleta manual, --diaria ou --dry-run.")
     if args.hours is not None and not 1 <= args.hours <= MAX_SEARCH_HOURS:
         parser.error(f"--hours deve estar entre 1 e {MAX_SEARCH_HOURS}")
-    if args.status and (not args.status[0].isdigit() or args.status[1] not in STATUSES):
+    if args.status and (not args.status[0].isdecimal() or len(args.status[0]) > 19
+                        or not 1 <= int(args.status[0]) <= 2**63 - 1 or args.status[1] not in STATUSES):
         parser.error("--status requer ID numérico e um dos valores: " + ", ".join(STATUSES))
     if args.abrir and (args.dry_run or args.list or args.uso_ia or args.avaliar_arquivo or args.avaliar_formulario or args.status):
         parser.error("--abrir acompanha a coleta, --diaria ou --painel")
@@ -146,20 +179,22 @@ def main() -> int:
         if args.avaliar_arquivo:
             review_text(args.avaliar_arquivo, settings, console)
             return 0
+        progress_changes = CandidacyProgress.model_validate(changes) if args.status else None
         repo = Repository.for_settings(settings, preview=args.dry_run or args.list or args.uso_ia or args.painel)
         if args.uso_ia:
             print_ai_usage(console, repo, settings)
             return 0
         if args.list:
             table = Table("ID", "Vaga", "Fonte", "Candidatura", "Anúncio / Google Forms", header_style="cyan")
-            for row in islice(repo.visible_approved(settings.remote), 50):
+            for row in islice(repo.panel_jobs(settings.remote), 50):
                 job = JobPosting.model_validate_json(row["posting"])
+                progress = CandidacyProgress.model_validate_json(row["progress"] or "{}")
                 links = job.url + ("\nGoogle Forms · " + job.active_form if job.active_form and job.active_form != job.url else "")
-                table.add_row(str(row["id"]), Text(job.title), job.source, row["status"], Text(links))
+                table.add_row(str(row["id"]), Text(job.title), job.source, Text(format_candidacy(row["status"], progress)), Text(links))
             console.print(table)
             return 0
         if args.status:
-            ok = repo.set_status(int(args.status[0]), args.status[1])
+            ok = repo.update_status(int(args.status[0]), args.status[1], progress_changes) is not None
             if ok:
                 write_panel(repo, settings.database.parent, settings)
             console.print("Registro atualizado." if ok else "Nenhum registro aplicável para esse ID.")

@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
-from src.collectors.base import meta
+from src.collectors.base import content, meta
 from src.collectors.community import announcement_title
 from src.collectors.public_page import public_page
 from src.core.forms import AUXILIARY_FORM, application_closed, application_forms, form_alias_pair, google_form_url
@@ -44,11 +44,13 @@ class FormInspection:
     details: FormDetails | None = None
     job_opening: bool = False
     recruitment: bool = False
+    full_description: str = ""
 
     def posting(self) -> JobPosting | None:
         if not self.job_opening or self.status != "open" or not self.details:
             return None
         return JobPosting(source="web", url=self.url, title=self.details.title, description=self.details.description,
+                          full_description=self.full_description,
                           form_url=self.url, form_status=self.status, form_details=self.details, precision="first_seen")
 
 
@@ -64,7 +66,8 @@ def inspect_page(url: str, soup: BeautifulSoup, roles: list[str], now: datetime 
     title = meta(soup, "og:title") or (heading.get_text(" ", strip=True) if heading else "")
     title = re.sub(r"\s*[-–]\s*Google (?:Forms|Formulários)$", "", title, flags=re.I).strip()
     intro = soup.select_one(".freebirdFormviewerViewHeaderDescription, .cBGGJ")
-    description = (intro.get_text("\n", strip=True) if intro else "") or meta(soup, "og:description")
+    description = (content(str(intro)) if intro else "") or meta(soup, "og:description")
+    full_description = "\n\n".join(filter(None, (title, description)))
     if (AUXILIARY_FORM.search(plain(title)) or AUXILIARY_FORM.match(plain(description).lstrip())
             or NON_JOB.search(plain(title)) or NON_JOB.match(plain(description).lstrip())):
         return FormInspection(url, "auxiliary")
@@ -89,7 +92,8 @@ def inspect_page(url: str, soup: BeautifulSoup, roles: list[str], now: datetime 
     hiring = bool(HIRING.search(plain(header)) or recruitment_field)
     label = f"{title} — {role}" if title and role and role != title else (role or title)
     details = FormDetails(title=label, description=header)
-    return FormInspection(url, "open", details, job_opening=bool(role and hiring), recruitment=hiring)
+    return FormInspection(url, "open", details, job_opening=bool(role and hiring),
+                          recruitment=hiring, full_description=full_description)
 
 
 def inspect_response(link: str, final: str, soup: BeautifulSoup, roles: list[str],

@@ -36,13 +36,28 @@ input{min-width:0;width:100%}
 .job::before{content:"";position:absolute;inset:0 0 auto;height:3px;background:var(--accent)}
 .job[data-status="candidatado"]{--accent:#0a7371;--status-bg:#ddf3ef}
 .job[data-status="entrevista"]{--accent:#7041a1;--status-bg:#f0e7ff}
-.job[data-status="descartada"]{--accent:#b32642;--status-bg:#ffe6ec}
+.job[data-status="case"]{--accent:#895115;--status-bg:#fff0d6}
+.job[data-status="segunda_entrevista"]{--accent:#6950a6;--status-bg:#ede7ff}
+.job[data-status="contratado"]{--accent:#176747;--status-bg:#ddf5e8}
+.job[data-status="reprovada"]{--accent:#b32642;--status-bg:#ffe6ec}
+.job[data-status="descartada"]{--accent:#4f5b73;--status-bg:#e8edf5;background:rgba(246,248,255,.64)}
+.job[data-status="descartada"] h2,.job[data-status="descartada"] .score{opacity:.78;transition:opacity .15s ease}
+.job[data-status="descartada"]:hover h2,.job[data-status="descartada"]:hover .score,.job[data-status="descartada"]:focus-within h2,.job[data-status="descartada"]:focus-within .score{opacity:1}
+.job[data-status="descartada"] .status-track span{opacity:.65}
 .status-label{display:inline-block;margin-left:.38rem;padding:.1rem .52rem;border-radius:2rem;background:var(--status-bg);color:var(--accent);font-size:.76rem;font-weight:725;white-space:nowrap}
 .status-track{display:flex;align-items:center;width:max-content;--step-gap:clamp(.8rem,2.15vw,1.6rem);margin:.8rem 0 .82rem;cursor:default}
 .status-track span{position:relative;width:.62rem;height:.62rem;border-radius:50%;background:var(--step,#c4cee1)}
 .status-track span+span{margin-left:var(--step-gap)}
 .status-track span+span::before{content:"";position:absolute;top:calc(50% - 1px);right:100%;width:var(--step-gap);height:2px;background:var(--step,#c4cee1)}
-.status-track span:first-child,.job[data-status="candidatado"] .status-track span:nth-child(2),.job[data-status="entrevista"] .status-track span:nth-child(-n+3),.job[data-status="descartada"] .status-track span{--step:var(--accent)}
+.status-track span[data-filled]{--step:var(--accent)}
+.job[data-status="reprovada"] .status-track span[data-filled]:not([data-failed]){--step:#96768d}
+.process-preview{list-style:none;margin:0 0 .85rem;padding:0;display:flex;gap:.4rem .55rem;flex-wrap:wrap;font-size:.81rem;color:var(--muted)}
+.process-preview li{background:#edf1fa;border:1px solid rgba(198,208,229,.65);border-radius:.55rem;padding:.24rem .55rem}
+.process-preview strong{color:var(--ink)}
+.process-preview .rejection-stage{background:#ffeef2;border-color:#f3c4cf;color:#7e1d32}
+.process-preview .rejection-stage strong{color:#7e1d32}
+.process-preview .rejection-reason{flex-basis:100%;background:#fff4f6;border-color:#f3c4cf;color:#5e1d2c;white-space:pre-wrap}
+.process-preview .rejection-reason strong{color:#7e1d32}
 .job-top{align-items:start}
 .company,.meta,.found{margin:0}
 .company{font-size:.9rem;font-weight:650;color:var(--muted)}
@@ -56,6 +71,32 @@ a:hover,summary:hover{text-decoration:underline}
 .tags:empty{margin:.6rem 0}
 .tags li{background:#edf1fb;color:#424f70;border-radius:1rem;padding:.16rem .6rem;font-size:.78rem}
 .actions{border-top:1px solid var(--line);padding-top:.9rem;margin-top:.8rem;align-items:start;flex-wrap:wrap}
+.card-disclosures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem;margin-top:.85rem}
+.card-disclosures details{background:#f3f5fe;border:1px solid var(--line);border-radius:.65rem;overflow:hidden}
+.card-disclosures details[open]{grid-column:1/-1}
+.card-disclosures summary,.tracker summary{padding:.48rem .7rem;user-select:none;transition:background .15s ease}
+.card-disclosures summary:hover,.tracker summary:hover{background:rgba(59,67,143,.06);text-decoration:none}
+.card-disclosures details[open] summary,.tracker[open] summary{border-bottom:1px solid rgba(198,208,229,.7)}
+.card-disclosures ul{padding:.5rem 1rem .75rem 1.75rem;margin:0}
+.job-description{max-height:24rem;overflow-y:auto;white-space:pre-wrap;word-break:break-word;padding:.6rem .8rem .8rem;font-size:.9rem;line-height:1.6;color:var(--ink)}
+.job-description-empty{color:var(--muted);font-style:italic}
+.tracker{margin-top:.8rem;border:1px solid var(--line);border-radius:.7rem;background:#f3f5fb;overflow:hidden}
+.tracker form{display:grid;gap:.65rem;padding:.65rem .7rem .75rem}
+.tracker select,.tracker input,.tracker textarea{width:100%;min-width:0}
+.tracker textarea{min-height:4.5rem;resize:vertical;border:1px solid var(--line);border-radius:.65rem;background:#fff;color:inherit;font:inherit;padding:.45rem .65rem}
+.tracker-dates,.tracker-rejection{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,8.2rem),1fr));gap:.55rem}
+.tracker-rejection label:last-child{grid-column:1/-1}
+.tracker-submit,.pagination button{border:1px solid var(--line);border-radius:.55rem;background:#fff;color:var(--pine);padding:.43rem .75rem;font:inherit;font-size:.88rem;font-weight:650;cursor:pointer;transition:background .15s ease,border-color .15s ease}
+.pagination button:hover:not(:disabled){background:#eef1fc;border-color:#9ea9d8}
+.tracker-submit{justify-self:start;background:var(--pine);color:#fff;border-color:var(--pine)}
+.tracker-submit:hover:not(:disabled){background:#313978;border-color:#313978}
+.list-options,.pagination{display:flex;align-items:center;justify-content:space-between;gap:.65rem;flex-wrap:wrap}
+.list-options{margin:1.1rem 0 .75rem}
+.list-options .count{margin:0}
+.list-options label{display:flex;align-items:center;gap:.45rem}
+.list-options select{min-height:2.1rem}
+.pagination{justify-content:center;gap:.8rem;margin-top:1.35rem;color:var(--muted);font-size:.9rem;font-weight:600}
+.pagination button:disabled,.tracker-submit:disabled{opacity:.55;cursor:default}
 a.form-link{display:inline-flex;align-items:center;background:var(--pine);color:white;border-radius:.55rem;padding:.35rem .7rem;font-size:.85rem;text-decoration:none}
 a.form-link:hover{background:#313978}
 .form-note{font-size:.85rem;color:var(--pine);margin:.4rem 0;font-weight:650}
@@ -66,11 +107,13 @@ details ul{padding-left:1.2rem;font-size:.88rem}
 details li+li{margin-top:.45rem}
 summary,.open{color:var(--pine);font-weight:650;font-size:.89rem;cursor:pointer}
 .open{flex-shrink:0;text-underline-offset:.2rem}
-.status-feedback{margin:.55rem 0 0;color:#9e2941;font-size:.83rem}
+.status-feedback{margin:.15rem 0 0;color:var(--muted);font-size:.83rem;font-weight:600}
+.status-feedback[data-state="ok"]{color:#176747}
+.status-feedback[data-state="error"]{color:#9e2941}
 .status-feedback:empty{display:none}
 .empty{margin:0;color:var(--muted)}
 [hidden]{display:none!important}
-@media(max-width:42rem){.grid{grid-template-columns:1fr}.tools{gap:.6rem}.search{flex-basis:100%}.tools label:not(.search){flex:1 1 42%;min-width:0}select{width:100%}.bar{gap:.3rem 1rem}}
+@media(max-width:42rem){.grid{grid-template-columns:1fr}.tools{gap:.6rem}.search{flex-basis:100%}.tools label:not(.search){flex:1 1 42%;min-width:0}select{width:100%}.list-options select{width:auto}.bar{gap:.3rem 1rem}}
 </style>
 </head>
 <body>
@@ -84,17 +127,42 @@ $coverage
 <label>Exibir vagas<select id="period">$last_option<option value="0">Todo o histórico salvo</option><option value="1">Encontradas nas últimas 24 horas</option><option value="7">Encontradas nos últimos 7 dias</option></select></label>
 <label>Inscrição<select id="form-filter"><option value="all">Todos os canais</option><option value="form">Google Forms</option><option value="verified">Google Forms verificados</option></select></label>
 <label>Ordenar por<select id="sort"><option value="priority">Google Forms primeiro</option><option value="time">Mais recentes</option><option value="score">Maior aderência</option></select></label>
+<label>Candidatura<select id="status-filter"><option value="todas" selected>Todas</option><option value="ativas">Ativas (sem descartadas)</option>$status_options</select></label>
+<label>Nota mínima<select id="min-score-filter"><option value="0">Qualquer nota</option><option value="5">5,0</option><option value="6.5">6,5</option><option value="7.5">7,5</option></select></label>
 </section>
-<p id="count" class="count" aria-live="polite">$count oportunidade(s)</p>
+<div class="list-options">
+  <p id="count" class="count" aria-live="polite">$count oportunidade(s)</p>
+  <label>Por página<select id="page-size"><option value="20" selected>20</option><option value="50">50</option><option value="100">100</option><option value="all">Mostrar tudo</option></select></label>
+</div>
 <div id="grid" class="grid">$cards</div>
 <p class="empty" id="empty" $no_cards>$empty</p>
+<nav class="pagination" aria-label="Páginas de vagas" hidden>
+  <button type="button" id="previous-page">Anterior</button><span id="page-label" aria-live="polite"></span><button type="button" id="next-page">Próxima</button>
+</nav>
 </main>
 <script>
 const search = document.querySelector('#search'), period = document.querySelector('#period'), sort = document.querySelector('#sort');
 const grid = document.querySelector('#grid'), cards = Array.from(grid.children), empty = document.querySelector('#empty');
 const formFilter = document.querySelector('#form-filter');
+const statusFilter = document.querySelector('#status-filter'), minScore = document.querySelector('#min-score-filter');
+const pageSize = document.querySelector('#page-size'), pagination = document.querySelector('.pagination');
+const previousPage = document.querySelector('#previous-page'), nextPage = document.querySelector('#next-page');
+let currentPage = 1;
+const initialEmpty = empty.textContent;
 const fold = value => value.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('pt-BR');
-const texts = new Map(cards.map(card => [card, fold(card.textContent)]));
+function cardSearchText(card) {
+  const parts = [];
+  for (const child of card.children) {
+    if (child.classList && child.classList.contains('tracker')) continue;
+    parts.push(child.textContent);
+  }
+  return fold(parts.join(' '));
+}
+const texts = new Map();
+function refreshCardText(card) {
+  texts.set(card, cardSearchText(card));
+}
+for (const card of cards) refreshCardText(card);
 function expireFormBadges() {
   const now = Date.now();
   let changed = false;
@@ -111,19 +179,22 @@ function expireFormBadges() {
     const verifiedUntil = Number(card.dataset.formUntil) * 1000;
     if (formDeadline && formDeadline <= now) {
       card.dataset.form = '0';
-      card.querySelector('.form-note').textContent = 'Google Forms · inscrições encerradas';
+      const note = card.querySelector('.form-note');
+      if (note) note.textContent = 'Google Forms · inscrições encerradas';
       for (const link of card.querySelectorAll('[data-form-link]')) {
         if (link.closest('h2')) link.replaceWith(link.textContent);
         else link.remove();
       }
-      texts.set(card, fold(card.textContent));
+      refreshCardText(card);
       changed = true;
       continue;
     }
     if (formDeadline) next = Math.min(next, formDeadline);
     if (card.dataset.form === '2' && verifiedUntil <= now) {
       card.dataset.form = '1';
-      card.querySelector('.form-note').append(' · precisa ser reconfirmado');
+      const note = card.querySelector('.form-note');
+      if (note) note.append(' · precisa ser reconfirmado');
+      refreshCardText(card);
       changed = true;
     } else if (card.dataset.form === '2') {
       next = Math.min(next, verifiedUntil);
@@ -135,34 +206,61 @@ function update() {
   expireFormBadges();
   const floor = Number(period.value) ? Date.now()/1000 - Number(period.value)*86400 : 0;
   const term = fold(search.value.trim());
-  let count = 0;
-  cards.sort((a,b) => {
+  const matching = cards.filter(card => {
+    const inPeriod = (period.value !== 'last' || card.dataset.lastHunt === '1') && Number(card.dataset.time) >= floor;
+    const statusOk = statusFilter.value === 'todas'
+      || (statusFilter.value === 'ativas' ? card.dataset.status !== 'descartada' : statusFilter.value === card.dataset.status);
+    return inPeriod &&
+      (texts.get(card) || '').includes(term) &&
+      (formFilter.value !== 'form' || card.dataset.form !== '0') &&
+      (formFilter.value !== 'verified' || card.dataset.form === '2') &&
+      statusOk &&
+      Number(card.dataset.score) >= Number(minScore.value);
+  }).sort((a,b) => {
+    const discarded = Number(a.dataset.status === 'descartada') - Number(b.dataset.status === 'descartada');
+    if (discarded) return discarded;
     if (sort.value === 'priority') {
       return Number(b.dataset.form)-Number(a.dataset.form) || Number(b.dataset.score)-Number(a.dataset.score) || Number(b.dataset.time)-Number(a.dataset.time);
     }
     return Number(b.dataset[sort.value])-Number(a.dataset[sort.value]) || Number(b.dataset.time)-Number(a.dataset.time);
   });
-  for (const card of cards) {
-    card.hidden = (period.value === 'last' && card.dataset.lastHunt !== '1') || Number(card.dataset.time) < floor ||
-      !texts.get(card).includes(term) || (formFilter.value === 'form' && card.dataset.form === '0') ||
-      (formFilter.value === 'verified' && card.dataset.form !== '2');
-    if (!card.hidden) count++;
-    grid.append(card);
-  }
-  document.querySelector('#count').textContent = count === 1 ? '1 oportunidade' : count + ' oportunidades';
+  const count = matching.length;
+  const size = Number(pageSize.value) || count || 1;
+  const pages = Math.max(1, Math.ceil(count / size));
+  currentPage = Math.min(pages, Math.max(1, currentPage));
+  const start = (currentPage - 1) * size;
+  const displayed = matching.slice(start, start + size);
+  const onPage = new Set(displayed);
+  for (const card of cards) card.hidden = !onPage.has(card);
+  grid.append(...displayed);
+  document.querySelector('#count').textContent = count > size
+    ? (start + 1) + '–' + (start + displayed.length) + ' de ' + count + ' oportunidades'
+    : count === 1 ? '1 oportunidade' : count + ' oportunidades';
   empty.hidden = count > 0;
-  if (cards.length && !count) empty.textContent = 'Nenhuma vaga neste filtro. Tente outro termo ou escolha todo o histórico.';
+  empty.textContent = cards.length ? 'Nenhuma vaga corresponde aos filtros.' : initialEmpty;
+  pagination.hidden = pages === 1;
+  document.querySelector('#page-label').textContent = 'Página ' + currentPage + ' de ' + pages;
+  previousPage.disabled = currentPage === 1;
+  nextPage.disabled = currentPage === pages;
 }
-search.addEventListener('input',update);
-period.addEventListener('change',update);
-formFilter.addEventListener('change',update);
-sort.addEventListener('change',update);
+function resetPage() { currentPage = 1; update(); }
+search.addEventListener('input',resetPage);
+for (const control of [period, formFilter, sort, statusFilter, minScore, pageSize]) {
+  control.addEventListener('change',resetPage);
+}
+for (const [button, step] of [[previousPage, -1], [nextPage, 1]]) {
+  button.addEventListener('click', () => {
+    currentPage += step;
+    update();
+    document.querySelector('#count').scrollIntoView({ block: 'nearest' });
+  });
+}
 update();
 let expiryTimer;
 function refreshAtNextDeadline() {
   clearTimeout(expiryTimer);
   const { changed, next } = expireFormBadges();
-  if (changed) formFilter.dispatchEvent(new Event('change'));
+  if (changed) update();
   if (Number.isFinite(next)) {
     expiryTimer = setTimeout(refreshAtNextDeadline, Math.min(2147483647, Math.max(0, next - Date.now())));
   }

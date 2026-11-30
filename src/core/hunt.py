@@ -17,7 +17,7 @@ from src.collectors.google_forms import different_form_role, read_form, resolve_
 from src.collectors.gupy import Gupy
 from src.collectors.hackernews import HackerNews
 from src.collectors.jobspy import JobSpy
-from src.collectors.portals import HtmlBoard, Nube
+from src.collectors.portals import HtmlBoard, Nube, fetch_full_description
 from src.collectors.web import WebSearch
 from src.core.config import Settings
 from src.core.forms import AUXILIARY_FORM, application_closed, application_form, google_form_url
@@ -133,6 +133,7 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
         ctx = Context(settings, now, hours, repo.checkpoint("nube"), repo.seen_urls("nube"), public, extend_forms)
         sources = [COLLECTORS[name](name, ctx) for name in dict.fromkeys(settings.sources)]
         form_checks = {}
+        description_pages = {}
         candidate_ids = set()
 
         async def ingest(collector):
@@ -159,6 +160,18 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
                     job.form_checked_at = observed
                 decision = evaluate(job, settings, ctx.cutoff, observed, ctx.last_nube, records,
                                     first_seen=first_seen, form_cutoff=ctx.form_cutoff)
+                if decision.eligible and not dry and job.source in ("infojobs", "vagascom") and not job.full_description:
+                    if job.url not in description_pages:
+                        previous = next((saved for row in repo.lookup(job)
+                                         if (saved := JobPosting.model_validate_json(row["posting"])).url == job.url
+                                         and saved.full_description), None)
+                        if previous and previous.description == job.description:
+                            description_pages[job.url] = previous.full_description
+                        else:
+                            description_pages[job.url] = (
+                                await fetch_full_description(ctx.client, job) or (previous.full_description if previous else "")
+                            )
+                    job.full_description = description_pages[job.url]
                 job_id = repo.record(job, decision, observed, keep_approved=decision.reason in TIME_FILTERS)
                 if decision.eligible:
                     saved = repo.db.execute("SELECT posting,decision,collected_at FROM jobs WHERE id=?", (job_id,)).fetchone()

@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from src.core.config import AiBudget, Settings
 from src.core.forms import application_form, google_form_url
-from src.core.models import STATUS_LABELS, Analysis, Decision, JobPosting, Status, canonical_url, normalized
+from src.core.models import STATUS_LABELS, Analysis, CandidacyProgress, Decision, JobPosting, Status, canonical_url, normalized
 from src.filters.profile import read_profile
 from src.filters.rules import APPLICATION_CLOSED, TIME_FILTERS, evaluate, evaluate_application
 from src.filters.workplace import available_from_brazil, workplace
@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     posting TEXT NOT NULL,
     decision TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'nova',
+    progress TEXT NOT NULL DEFAULT '{}',
     collected_at TEXT NOT NULL,
     eligible_at TEXT,
     delivery TEXT NOT NULL DEFAULT 'filtered',
@@ -89,11 +90,28 @@ class Repository:
                 self.db.execute("ALTER TABLE hunts ADD COLUMN result_ids TEXT")
             if "url" not in cols:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN url TEXT")
-            missing = self.db.execute("SELECT id, posting FROM jobs WHERE url IS NULL").fetchall()
+            if "progress" not in cols:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN progress TEXT NOT NULL DEFAULT '{}'")
+            missing = self.db.execute("SELECT id, posting, eligible_at, delivery FROM jobs WHERE url IS NULL").fetchall()
             for row in missing:
-                url = JobPosting.model_validate_json(row["posting"]).url
-                owner = self.db.execute("SELECT id FROM jobs WHERE url=? AND id!=?", (url, row["id"])).fetchone()
+                dup_posting = JobPosting.model_validate_json(row["posting"])
+                url = dup_posting.url
+                owner = self.db.execute(
+                    "SELECT id, posting, eligible_at FROM jobs WHERE url=? AND id!=?",
+                    (url, row["id"]),
+                ).fetchone()
                 if owner:
+                    owner_posting = JobPosting.model_validate_json(owner["posting"])
+                    preserved_full = self._preserve_full_description(owner_posting, dup_posting)
+                    if preserved_full != owner_posting.full_description:
+                        owner_posting = owner_posting.model_copy(update={"full_description": preserved_full})
+                        self.db.execute("UPDATE jobs SET posting=? WHERE id=?", (owner_posting.model_dump_json(), owner["id"]))
+                    self._merge_candidacy(owner["id"], row["id"])
+                    if owner["eligible_at"] is None and row["eligible_at"] is not None:
+                        self.db.execute(
+                            "UPDATE jobs SET eligible_at=?, delivery=? WHERE id=?",
+                            (row["eligible_at"], row["delivery"], owner["id"]),
+                        )
                     self.db.execute("UPDATE OR IGNORE aliases SET job_id=? WHERE job_id=?", (owner["id"], row["id"]))
                     self.db.execute("DELETE FROM aliases WHERE job_id=?", (row["id"],))
                     self.db.execute("DELETE FROM jobs WHERE id=?", (row["id"],))
@@ -253,6 +271,55 @@ class Repository:
                 matches.append(row)
         return matches
 
+    @staticmethod
+    def _preserve_full_description(target: JobPosting, fallback: JobPosting) -> str:
+        fallback_text = fallback.full_description.strip()
+        if not fallback_text:
+            return target.full_description
+        target_text = target.full_description.strip()
+        if not target_text:
+            return fallback.full_description
+        same_context = (
+            target.url == fallback.url
+            or (bool(target.description.strip()) and target.description.strip() == fallback.description.strip())
+        )
+        if same_context and len(target_text) < len(fallback_text):
+            return fallback.full_description
+        return target.full_description
+
+    def _merge_candidacy(self, job_id: int, duplicate_id: int) -> None:
+        current = self.db.execute("SELECT status,progress FROM jobs WHERE id=?", (job_id,)).fetchone()
+        duplicate = self.db.execute("SELECT status,progress FROM jobs WHERE id=?", (duplicate_id,)).fetchone()
+        current_status = "nova" if current["status"] == "salva" else current["status"]
+        duplicate_status = "nova" if duplicate["status"] == "salva" else duplicate["status"]
+        status = current_status if current_status != "nova" else duplicate_status
+        current_progress = CandidacyProgress.model_validate_json(current["progress"] or "{}")
+        duplicate_progress = CandidacyProgress.model_validate_json(duplicate["progress"] or "{}")
+        merged = duplicate_progress.model_dump(exclude_none=True) | current_progress.model_dump(exclude_none=True)
+        if current_status != "reprovada" and status == "reprovada":
+            primary, secondary = duplicate_progress, current_progress
+        elif current_status == "reprovada" or current_progress.etapa_reprovacao:
+            primary, secondary = current_progress, duplicate_progress
+        else:
+            primary, secondary = duplicate_progress, current_progress
+        if primary.etapa_reprovacao:
+            merged["etapa_reprovacao"] = primary.etapa_reprovacao
+            if primary.motivo_reprovacao is not None:
+                merged["motivo_reprovacao"] = primary.motivo_reprovacao
+            elif secondary.etapa_reprovacao == primary.etapa_reprovacao and secondary.motivo_reprovacao is not None:
+                merged["motivo_reprovacao"] = secondary.motivo_reprovacao
+            else:
+                merged.pop("motivo_reprovacao", None)
+        elif secondary.etapa_reprovacao:
+            merged["etapa_reprovacao"] = secondary.etapa_reprovacao
+            if secondary.motivo_reprovacao is not None:
+                merged["motivo_reprovacao"] = secondary.motivo_reprovacao
+            else:
+                merged.pop("motivo_reprovacao", None)
+        progress = CandidacyProgress.model_validate(merged)
+        self.db.execute("UPDATE jobs SET status=?,progress=? WHERE id=?",
+                        (status, progress.model_dump_json(exclude_none=True), job_id))
+
     def record(self, job: JobPosting, decision: Decision, now: datetime, *, keep_approved: bool = False) -> int:
         if (url := canonical_url(job.url)) != job.url:
             job = job.model_copy(update={"url": url})
@@ -280,12 +347,23 @@ class Repository:
                 prefer_ad = announcement_priority(job) > announcement_priority(previous)
                 job_id, delivery = keep["id"], keep["delivery"]
                 was_approved = keep["eligible_at"] is not None
+                previous_posting_updated = False
+                had_full_description = bool(previous.full_description.strip())
+                best_dup_full = ""
                 # Uma URL antes anônima pode ganhar empresa e unir dois registros sem duplicar links.
                 for duplicate in matches[1:]:
+                    dup_posting = JobPosting.model_validate_json(duplicate["posting"])
+                    if not had_full_description:
+                        if len(dup_posting.full_description.strip()) > len(best_dup_full.strip()):
+                            best_dup_full = dup_posting.full_description
+                    else:
+                        preserved_dup = self._preserve_full_description(previous, dup_posting)
+                        if preserved_dup != previous.full_description:
+                            previous = previous.model_copy(update={"full_description": preserved_dup})
+                            previous_posting_updated = True
+                    self._merge_candidacy(job_id, duplicate["id"])
                     self.db.execute("UPDATE OR IGNORE aliases SET job_id=? WHERE job_id=?", (job_id, duplicate["id"]))
                     self.db.execute("DELETE FROM aliases WHERE job_id=?", (duplicate["id"],))
-                    if keep["status"] == "nova" and duplicate["status"] != "nova":
-                        self.db.execute("UPDATE jobs SET status=? WHERE id=?", (duplicate["status"], job_id))
                     if not was_approved and duplicate["eligible_at"] is not None:
                         self.db.execute(
                             "UPDATE jobs SET eligible_at=?, delivery=? WHERE id=?",
@@ -294,22 +372,45 @@ class Repository:
                         was_approved = True
                         delivery = duplicate["delivery"]
                     self.db.execute("DELETE FROM jobs WHERE id=?", (duplicate["id"],))
+                if not had_full_description and best_dup_full:
+                    previous = previous.model_copy(update={"full_description": best_dup_full})
+                    previous_posting_updated = True
+                if previous_posting_updated:
+                    self.db.execute("UPDATE jobs SET posting=? WHERE id=?", (previous.model_dump_json(), job_id))
                 if not keep["url"]:
                     self.db.execute("UPDATE OR IGNORE jobs SET url=? WHERE id=?", (job.url, job_id))
+                preserved = self._preserve_full_description(job, previous)
+                if preserved != job.full_description:
+                    job = job.model_copy(update={"full_description": preserved})
             self.db.executemany(
                 "INSERT OR IGNORE INTO aliases VALUES(?,?,?)",
                 [(key, job_id, job.source) for key in self.aliases(job)],
             )
+
+            def persist_previous_full_description() -> None:
+                if not matches:
+                    return
+                updated_full = self._preserve_full_description(previous, job)
+                if updated_full != previous.full_description:
+                    self.db.execute(
+                        "UPDATE jobs SET posting=? WHERE id=?",
+                        (previous.model_copy(update={"full_description": updated_full}).model_dump_json(), job_id),
+                    )
+
             if matches and job.url != previous.url:
                 if announcement_priority(job) < announcement_priority(previous):
+                    persist_previous_full_description()
                     return job_id
                 if previous_decision.reason == APPLICATION_CLOSED and not prefer_ad:
+                    persist_previous_full_description()
                     return job_id
+            posting_written = False
             if was_approved:
                 # Vaga já aprovada e salva nunca é apagada do histórico em buscas futuras.
                 if decision.eligible:
                     if (not prefer_ad and previous.url != job.url and previous.active_form and not job.active_form
                             and previous_decision.eligible):
+                        persist_previous_full_description()
                         return job_id
                     inputs = {"title", "level", "description", "location", "workplace", "is_remote", "form_details"}
                     if (previous_decision.analysis and not decision.analysis and not decision.ai_unavailable
@@ -321,12 +422,14 @@ class Repository:
                         "UPDATE jobs SET posting=?, decision=?, delivery=? WHERE id=?",
                         (job.model_dump_json(), decision.model_dump_json(), approved_state, job_id),
                     )
+                    posting_written = True
                 elif (prefer_ad or previous.url == job.url or decision.reason == APPLICATION_CLOSED) and (
                     not keep_approved or decision.reason not in TIME_FILTERS
                 ):
                     # Uma nova leitura pode mudar a modalidade, o nível ou o destino da candidatura.
                     self.db.execute("UPDATE jobs SET posting=?, decision=? WHERE id=?",
                                     (job.model_dump_json(), decision.model_dump_json(), job_id))
+                    posting_written = True
             elif delivery == "filtered" or (not keep_approved and decision.eligible):
                 approved_state = delivery if delivery in ("sent", "uncertain") else "pending"
                 self.db.execute(
@@ -341,6 +444,9 @@ class Repository:
                         job_id,
                     ),
                 )
+                posting_written = True
+            if not posting_written:
+                persist_previous_full_description()
         return job_id
 
     def confirm_form_closures(self, links: set[str], settings: Settings, now: datetime, records=None) -> dict[int, bool]:
@@ -369,14 +475,21 @@ class Repository:
     def approved(self):
         return self.db.execute("SELECT * FROM jobs WHERE eligible_at IS NOT NULL ORDER BY eligible_at DESC, id DESC")
 
-    def visible_approved(self, remote: bool = True):
+    def visible_approved(self, remote: bool = True, *, include_tracked: bool = False):
         for row in self.approved():
+            if include_tracked and (row["status"] not in ("nova", "salva") or (row["progress"] or "{}").strip() != "{}"):
+                yield row
+                continue
             job = JobPosting.model_validate_json(row["posting"])
             if not Decision.model_validate_json(row["decision"]).eligible:
                 continue
             if remote and (workplace(job.profile_details)[0] != "remote" or not available_from_brazil(job.profile_details)):
                 continue
             yield row
+
+    def panel_jobs(self, remote: bool = True):
+        """Mantém o acompanhamento quando o anúncio muda ou encerra."""
+        return self.visible_approved(remote, include_tracked=True)
 
     def finish_hunt(self, hours: int, listings: int, sources_ok: int, sources_total: int, errors: int, source_stats=(),
                     *, result_ids: set[int] | None = None):
@@ -448,10 +561,24 @@ class Repository:
                                    (job_id,)).rowcount == 1
 
     def set_status(self, job_id: int, status: Status) -> bool:
+        return self.update_status(job_id, status) is not None
+
+    def update_status(self, job_id: int, status: Status, changes: CandidacyProgress | None = None) -> CandidacyProgress | None:
         if status not in STATUS_LABELS:
-            return False
+            return None
         with self.db:
-            return self.db.execute("UPDATE jobs SET status=? WHERE id=?", (status, job_id)).rowcount == 1
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute("SELECT progress FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            progress = CandidacyProgress.model_validate_json(row["progress"] or "{}")
+            if changes is not None:
+                progress = CandidacyProgress.model_validate(progress.model_dump() | changes.model_dump(exclude_unset=True))
+            if status == "reprovada" and not progress.etapa_reprovacao:
+                raise ValueError("Selecione a etapa da reprovação.")
+            self.db.execute("UPDATE jobs SET status=?, progress=? WHERE id=?",
+                            (status, progress.model_dump_json(exclude_none=True), job_id))
+            return progress
 
     def latest(self):
         return self.db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 50").fetchall()

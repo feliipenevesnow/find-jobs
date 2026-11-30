@@ -3,18 +3,57 @@ import hashlib
 import json
 import re
 import unicodedata
-from datetime import datetime, timedelta, timezone
-from typing import Literal
+from datetime import date, datetime, timedelta, timezone
+from typing import Annotated, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from pydantic import AwareDatetime, BaseModel, Field, computed_field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator
 
-Status = Literal["nova", "candidatado", "entrevista", "descartada"]
-STATUS_LABELS = {"nova": "Nova", "candidatado": "Candidatura enviada", "entrevista": "Entrevista", "descartada": "Descartada"}
+Status = Literal["nova", "candidatado", "entrevista", "case", "segunda_entrevista", "contratado", "reprovada", "descartada"]
+RejectionStage = Literal["candidatado", "entrevista", "case", "segunda_entrevista"]
+REJECTION_STAGES: tuple[RejectionStage, ...] = ("candidatado", "entrevista", "case", "segunda_entrevista")
+STATUS_LABELS = {
+    "nova": "Nova",
+    "candidatado": "Candidatura enviada",
+    "entrevista": "Entrevista",
+    "case": "Case",
+    "segunda_entrevista": "Segunda entrevista",
+    "contratado": "Contratado",
+    "reprovada": "Reprovada",
+    "descartada": "Descartada",
+}
 FORM_VERIFICATION_AGE = timedelta(hours=24)
 Precision = Literal["timestamp", "day", "native", "discovery", "first_seen", "updated", "unknown"]
 Workplace = Literal["unknown", "remote", "hybrid", "onsite"]
 FormStatus = Literal["listed", "open", "closed", "unrelated", "auxiliary"]
+
+
+class CandidacyProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    entrevista_em: date | None = None
+    case_em: date | None = None
+    segunda_entrevista_em: date | None = None
+    etapa_reprovacao: RejectionStage | None = None
+    motivo_reprovacao: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] | None = None
+
+    @field_validator("entrevista_em", "case_em", "segunda_entrevista_em", mode="before")
+    @classmethod
+    def calendar_day(cls, value):
+        if value is None or type(value) is date:
+            return value
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return date.fromisoformat(value)
+        raise ValueError("Informe uma data no formato AAAA-MM-DD.")
+
+    @field_validator("motivo_reprovacao", mode="before")
+    @classmethod
+    def clean_reason(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, str):
+            text = value.strip()
+            return text or None
+        return value
 
 
 def plain(text: str) -> str:
@@ -64,6 +103,7 @@ class FormDetails(BaseModel):
 
 class JobPosting(JobDetails):
     company: str = ""
+    full_description: str = ""
     url: str
     application_url: str | None = None
     published_at: AwareDatetime | None = None

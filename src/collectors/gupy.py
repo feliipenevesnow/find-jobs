@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
-from src.collectors.base import BaseCollector, content, parse_time, safe_error, log
+from src.collectors.base import BaseCollector, content, full_posting_text, log, parse_time, safe_error
 from src.core.models import JobPosting
 from src.filters.rules import contains_any
 
@@ -49,12 +49,31 @@ class Gupy(BaseCollector):
                         and not (self.ctx.settings.remote and mode in ("onsite", "hybrid"))):
                     try:
                         detail = await self.get(url)
-                        script = BeautifulSoup(detail.text, "html.parser").find("script", id="__NEXT_DATA__")
-                        info = json.loads(script.get_text())["props"]["pageProps"]["job"] if script else {}
-                        description = " ".join(content(info.get(k)) for k in
-                                               ["description", "responsibilities", "prerequisites", "relevantExperiences"])
-                        if description.strip():
-                            job.description = description.strip()
+                        soup = BeautifulSoup(detail.text, "html.parser")
+                        script = soup.find("script", id="__NEXT_DATA__")
+                        info = {}
+                        if script:
+                            try:
+                                payload = json.loads(script.get_text())
+                                candidate = payload.get("props", {}).get("pageProps", {}).get("job")
+                                if isinstance(candidate, dict):
+                                    info = candidate
+                            except (ValueError, AttributeError):
+                                pass
+                        parts = [
+                            text
+                            for key in ("description", "responsibilities", "prerequisites", "relevantExperiences")
+                            if (text := content(info.get(key)))
+                        ]
+                        if parts:
+                            job.description = "\n\n".join(parts)
+                        extra = content(info.get("additionalInformation"))
+                        structured = "\n\n".join(filter(None, (job.description, extra)))
+                        container = soup.select_one("article") or soup.select_one("main")
+                        if full := full_posting_text(container, structured):
+                            job.full_description = full
+                            if not job.description:
+                                job.description = full
                         detail_mode = modes.get((info.get("workplaceType") or "").lower())
                         if detail_mode:
                             job.workplace = detail_mode

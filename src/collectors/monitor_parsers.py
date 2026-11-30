@@ -512,7 +512,7 @@ def _vc_extrair_cards(html_texto):
             "location": local,
             "job_url": (VAGASCOM_BASE + href) if href.startswith("/") else href,
             "date_posted": d.isoformat() if d else "",
-            "description": _limpar(resumo)[:800],
+            "description": _limpar(resumo),
             "level": nivel,
             "remote": modelo == "100% Home Office",
             "workplace": {"Na empresa e Home Office": "hybrid", "Na empresa": "onsite",

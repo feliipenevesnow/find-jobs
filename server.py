@@ -21,7 +21,7 @@ from rich.console import Console
 
 from src.core.config import MAX_SEARCH_HOURS, Settings
 from src.core.hunt import hunt
-from src.core.models import STATUS_LABELS, JobPosting
+from src.core.models import REJECTION_STAGES, STATUS_LABELS, CandidacyProgress, JobPosting
 from src.panel import write_panel
 from src.storage.repository import Repository
 
@@ -85,15 +85,15 @@ LIVE_UI_SNIPPET = """
   }
   .alarm-banner strong { color: var(--pine); }
   .status-select {
-    min-height: 2.05rem;
-    padding: .22rem .55rem;
-    font-size: .82rem;
+    min-height: 2.35rem;
+    padding: .28rem .6rem;
+    font-size: .86rem;
+    font-weight: 650;
     border-radius: .55rem;
     border: 1px solid var(--line);
     background: var(--status-bg);
     color: var(--accent);
   }
-  .actions-right { display: inline-flex; align-items: center; gap: .65rem; flex-wrap: wrap; margin-left: auto; }
 </style>
 <script>
 (function() {
@@ -102,6 +102,12 @@ LIVE_UI_SNIPPET = """
   const LAST_HUNT_ERROR = __LAST_HUNT_ERROR__;
   const ALARM_INFO = __ALARM_INFO_JSON__;
   const LABELS = __STATUS_LABELS_JSON__;
+  const REJECTION_STAGES = __REJECTION_STAGES_JSON__;
+  const DATE_FIELDS = [
+    ['entrevista_em', LABELS.entrevista],
+    ['case_em', LABELS.case],
+    ['segunda_entrevista_em', LABELS.segunda_entrevista],
+  ];
 
   const summaryEl = document.querySelector('.summary');
   if (summaryEl && ALARM_INFO) {
@@ -113,50 +119,7 @@ LIVE_UI_SNIPPET = """
     summaryEl.insertAdjacentElement('afterend', banner);
   }
 
-  const tools = document.querySelector('.tools');
-  let statusFilter = null;
-  let minScoreFilter = null;
-  if (tools) {
-    const stLabel = document.createElement('label');
-    stLabel.textContent = 'Candidatura';
-    statusFilter = document.createElement('select');
-    statusFilter.id = 'status-filter';
-    for (const [val, txt] of [
-      ['todas', 'Todas'],
-      ['ativas', 'Ativas (ocultar descartadas)'],
-      ['nova', 'Somente novas'],
-      ['candidatado', 'Candidatura enviada'],
-      ['entrevista', 'Entrevista'],
-      ['descartada', 'Descartadas']
-    ]) {
-      const o = document.createElement('option');
-      o.value = val;
-      o.textContent = txt;
-      statusFilter.appendChild(o);
-    }
-    stLabel.appendChild(statusFilter);
-    tools.appendChild(stLabel);
-
-    const scLabel = document.createElement('label');
-    scLabel.textContent = 'Nota mínima';
-    minScoreFilter = document.createElement('select');
-    minScoreFilter.id = 'min-score-filter';
-    for (const [val, txt] of [
-      ['0', 'Todas as aprovadas'],
-      ['5', 'Nota ≥ 5,0'],
-      ['6.5', 'Nota ≥ 6,5'],
-      ['7.5', 'Nota ≥ 7,5']
-    ]) {
-      const o = document.createElement('option');
-      o.value = val;
-      o.textContent = txt;
-      minScoreFilter.appendChild(o);
-    }
-    scLabel.appendChild(minScoreFilter);
-    tools.appendChild(scLabel);
-  }
-
-  const panelFilters = ['search', 'period', 'form-filter', 'sort', 'status-filter', 'min-score-filter']
+  const panelFilters = ['search', 'period', 'form-filter', 'sort', 'status-filter', 'min-score-filter', 'page-size']
     .map(id => document.getElementById(id)).filter(Boolean);
   const refreshed = history.state?.findJobsRefresh;
   if (refreshed) {
@@ -284,115 +247,151 @@ LIVE_UI_SNIPPET = """
     });
   }
 
-  function applyExtraFilters() {
-    if (typeof update === 'function') update();
-    const stVal = statusFilter ? statusFilter.value : 'todas';
-    const minSc = minScoreFilter ? Number(minScoreFilter.value) : 0;
-    let visible = 0;
-    const allCards = document.querySelectorAll('#grid .job');
-    for (const card of allCards) {
-      if (card.hidden) continue;
-      const st = card.dataset.status || 'nova';
-      const sc = Number(card.dataset.score || '0');
-      const statusOk =
-        stVal === 'todas' ? true :
-        stVal === 'ativas' ? st !== 'descartada' :
-        st === stVal;
-      if (!statusOk || sc < minSc) {
-        card.hidden = true;
-      } else {
-        visible++;
-      }
-    }
-    const countEl = document.querySelector('#count');
-    if (countEl) {
-      countEl.textContent = (visible === 1 ? '1 oportunidade exibida' : visible + ' oportunidades exibidas') +
-        ' (' + allCards.length + ' no histórico)';
-    }
-    const emptyEl = document.querySelector('#empty');
-    if (emptyEl) {
-      emptyEl.hidden = visible > 0;
-      if (allCards.length && !visible) {
-        emptyEl.textContent = 'Nenhuma vaga corresponde aos filtros selecionados acima.';
-      }
-    }
-  }
-
   for (const card of document.querySelectorAll('.job')) {
-    const openLink = card.querySelector('a.open');
-    const actions = card.querySelector('.actions');
-    if (!actions) continue;
-    const info = JOBS_MAP[card.dataset.url ?? openLink?.getAttribute('href')];
+    const info = JOBS_MAP[card.dataset.url];
     if (!info) continue;
-    card.dataset.status = info.status;
     const statusLabel = card.querySelector('.status-label');
     const statusTrack = card.querySelector('.status-track');
-    statusLabel.textContent = LABELS[info.status];
-    statusTrack.setAttribute('aria-label', 'Etapa: ' + LABELS[info.status]);
-
-    const rightBox = document.createElement('div');
-    rightBox.className = 'actions-right';
-
-    const select = document.createElement('select');
-    select.className = 'status-select';
-    select.setAttribute('aria-label', 'Status da candidatura');
-    const feedback = document.createElement('p');
-    feedback.className = 'status-feedback';
-    feedback.setAttribute('role', 'status');
+    const steps = Array.from(statusTrack.querySelectorAll('[data-stage]'));
+    const preview = card.querySelector('.process-preview');
+    const tracker = document.createElement('details');
+    tracker.className = 'tracker';
+    tracker.innerHTML = '<summary>Processo seletivo</summary><form>' +
+      '<label>Status<select name="status" class="status-select"></select></label>' +
+      '<div class="tracker-dates">' +
+      '<label>Data da entrevista<input name="entrevista_em" type="date"></label>' +
+      '<label>Data do case<input name="case_em" type="date"></label>' +
+      '<label>Data da segunda entrevista<input name="segunda_entrevista_em" type="date"></label></div>' +
+      '<div class="tracker-rejection" hidden>' +
+      '<label>Etapa da reprovação<select name="etapa_reprovacao">' +
+      '<option value="">Selecione a etapa</option></select></label>' +
+      '<label>Motivo da reprovação<textarea name="motivo_reprovacao" maxlength="2000" placeholder="Opcional: feedback recebido ou motivo"></textarea></label></div>' +
+      '<button class="tracker-submit" type="submit">Salvar processo</button>' +
+      '<p class="status-feedback" role="status"></p></form>';
+    const form = tracker.querySelector('form');
+    const select = form.elements.status;
+    const failedAt = form.elements.etapa_reprovacao;
+    const reason = form.elements.motivo_reprovacao;
+    const rejection = form.querySelector('.tracker-rejection');
+    const submit = form.querySelector('button');
+    const feedback = form.querySelector('.status-feedback');
     for (const [val, label] of Object.entries(LABELS)) {
-      const opt = document.createElement('option');
-      opt.value = val;
-      opt.textContent = label;
-      if (val === info.status) opt.selected = true;
-      select.appendChild(opt);
+      select.add(new Option(label, val));
     }
-
-    select.addEventListener('change', async () => {
-      const nextStatus = select.value;
-      select.disabled = true;
+    for (const stage of REJECTION_STAGES) {
+      if (LABELS[stage]) failedAt.add(new Option(LABELS[stage], stage));
+    }
+    function showRejection() {
+      const rejected = select.value === 'reprovada';
+      rejection.hidden = !rejected;
+      failedAt.disabled = reason.disabled = !rejected;
+      failedAt.required = rejected;
+      if (rejected && !failedAt.value && REJECTION_STAGES.includes(info.status)) {
+        failedAt.value = info.status;
+      }
+    }
+    function syncForm() {
+      const progress = info.progress || {};
+      select.value = info.status;
+      for (const [name] of DATE_FIELDS) {
+        form.elements[name].value = progress[name] ?? '';
+      }
+      failedAt.value = progress.etapa_reprovacao ?? '';
+      reason.value = progress.motivo_reprovacao ?? '';
+      showRejection();
+    }
+    function refreshProcess() {
+      const progress = info.progress || {};
+      const failure = info.status === 'reprovada' && LABELS[progress.etapa_reprovacao]
+        ? progress.etapa_reprovacao : null;
+      card.dataset.status = info.status;
+      statusLabel.textContent = LABELS[info.status];
+      statusTrack.setAttribute('aria-label', failure ? 'Reprovação na etapa ' + LABELS[failure] : 'Etapa: ' + LABELS[info.status]);
+      const targetStage = info.status === 'reprovada' ? failure : info.status;
+      const current = targetStage ? steps.findIndex(step => step.dataset.stage === targetStage) : -1;
+      for (const [i, step] of steps.entries()) {
+        step.toggleAttribute('data-filled', current >= 0 && i <= current);
+        step.toggleAttribute('data-failed', step.dataset.stage === failure);
+      }
+      preview.replaceChildren();
+      function add(label, value, className = '', isoDate = '') {
+        const item = document.createElement('li');
+        const title = document.createElement('strong');
+        title.textContent = label;
+        if (className) item.className = className;
+        if (isoDate) {
+          const timeEl = document.createElement('time');
+          timeEl.dateTime = isoDate;
+          timeEl.textContent = value;
+          item.append(title, ' ', timeEl);
+        } else {
+          item.append(title, ' ' + value);
+        }
+        preview.appendChild(item);
+      }
+      for (const [field, label] of DATE_FIELDS) {
+        if (progress[field]) add(label, progress[field].split('-').reverse().join('/'), '', progress[field]);
+      }
+      if (failure) add('Reprovação', LABELS[failure], 'rejection-stage');
+      if (info.status === 'reprovada' && progress.motivo_reprovacao) {
+        add('Motivo', progress.motivo_reprovacao, 'rejection-reason');
+      }
+      preview.hidden = !preview.children.length;
+      if (typeof refreshCardText === 'function') refreshCardText(card);
+    }
+    select.addEventListener('change', showRejection);
+    form.addEventListener('input', () => {
+      if (feedback.textContent) {
+        feedback.textContent = '';
+        feedback.dataset.state = '';
+      }
+    });
+    card.appendChild(tracker);
+    syncForm();
+    refreshProcess();
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const status = select.value;
+      const progress = Object.fromEntries(DATE_FIELDS.map(([name]) => [name, form.elements[name].value || null]));
+      if (status === 'reprovada') {
+        if (!failedAt.value) {
+          feedback.dataset.state = 'error';
+          feedback.textContent = 'Selecione a etapa da reprovação.';
+          failedAt.focus();
+          return;
+        }
+        progress.etapa_reprovacao = failedAt.value;
+        progress.motivo_reprovacao = reason.value.trim() || null;
+      }
+      submit.disabled = true;
+      feedback.dataset.state = '';
       feedback.textContent = 'Salvando…';
       try {
         const res = await fetch('/api/status', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: info.id, status: nextStatus })
+          body: JSON.stringify({ id: info.id, status, progress })
         });
-        if (!res.ok) throw new Error('Falha ao salvar o status');
-        info.status = nextStatus;
-        card.dataset.status = nextStatus;
-        statusLabel.textContent = LABELS[nextStatus];
-        statusTrack.setAttribute('aria-label', 'Etapa: ' + LABELS[nextStatus]);
-        feedback.textContent = '';
-        applyExtraFilters();
-      } catch (_) {
-        select.value = info.status;
-        feedback.textContent = 'Não foi possível salvar. Tente novamente.';
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
+        if (!res.ok) throw new Error(data.error || 'Falha ao salvar o processo.');
+        info.status = data.status;
+        info.progress = data.progress || {};
+        syncForm();
+        refreshProcess();
+        feedback.dataset.state = 'ok';
+        feedback.textContent = 'Processo atualizado.';
+        update();
+      } catch (error) {
+        feedback.dataset.state = 'error';
+        feedback.textContent = error instanceof Error && error.message !== 'Failed to fetch'
+          ? error.message : 'Não foi possível salvar. Tente novamente.';
       } finally {
-        select.disabled = false;
+        submit.disabled = false;
       }
     });
-
-    rightBox.appendChild(select);
-    if (openLink) {
-      actions.replaceChild(rightBox, openLink);
-      rightBox.appendChild(openLink);
-    } else {
-      actions.appendChild(rightBox);
-    }
-    actions.after(feedback);
   }
-
-  if (statusFilter) statusFilter.addEventListener('change', applyExtraFilters);
-  if (minScoreFilter) minScoreFilter.addEventListener('change', applyExtraFilters);
-  const searchEl = document.querySelector('#search');
-  const periodEl = document.querySelector('#period');
-  const sortEl = document.querySelector('#sort');
-  if (searchEl) searchEl.addEventListener('input', applyExtraFilters);
-  if (periodEl) periodEl.addEventListener('change', applyExtraFilters);
-  if (sortEl) sortEl.addEventListener('change', applyExtraFilters);
-  const formEl = document.querySelector('#form-filter');
-  if (formEl) formEl.addEventListener('change', applyExtraFilters);
-  applyExtraFilters();
+  update();
 })();
 </script>
 """
@@ -516,12 +515,13 @@ def read_jobs_map_and_stats(settings: Settings) -> tuple[dict, dict]:
     try:
         jobs_map = {}
         approved_count = 0
-        for row in repo.visible_approved(settings.remote):
+        for row in repo.panel_jobs(settings.remote):
             approved_count += 1
             posting = JobPosting.model_validate_json(row["posting"])
             jobs_map[posting.url] = {
                 "id": row["id"],
                 "status": row["status"],
+                "progress": CandidacyProgress.model_validate_json(row["progress"] or "{}").model_dump(mode="json"),
             }
         last = repo.last_hunt()
         cp_morning = repo.checkpoint("alarme_manha")
@@ -548,7 +548,8 @@ def render_live_panel(config_path: Path, auto_hunt: bool = True) -> bytes:
     alarm_info = {"next_label": stats["next_alarm"]} if auto_hunt else None
     injected = (
         LIVE_UI_SNIPPET
-        .replace("__STATUS_LABELS_JSON__", json.dumps(STATUS_LABELS, ensure_ascii=False))
+        .replace("__STATUS_LABELS_JSON__", json.dumps(STATUS_LABELS, ensure_ascii=False).replace("</", "<\\/"))
+        .replace("__REJECTION_STAGES_JSON__", json.dumps(list(REJECTION_STAGES), ensure_ascii=False).replace("</", "<\\/"))
         .replace("__JOBS_MAP_JSON__", json.dumps(jobs_map, ensure_ascii=False).replace("</", "<\\/"))
         .replace("__INITIAL_HUNTING__", "true" if HUNT_LOCK.locked() else "false")
         .replace("__LAST_HUNT_ERROR__", json.dumps(SERVER_STATE["last_error"], ensure_ascii=False).replace("</", "<\\/"))
@@ -627,9 +628,9 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self._send_bytes(status, raw, "application/json; charset=utf-8", head_only=head_only)
 
-        def _read_json(self) -> dict:
+        def _read_json(self, max_length: int = 4096) -> dict:
             length = int(self.headers.get("Content-Length") or "0")
-            if not 0 <= length <= 4096:
+            if not 0 <= length <= max_length:
                 raise ValueError("Tamanho de requisição inválido")
             data = json.loads(self.rfile.read(length)) if length else {}
             if not isinstance(data, dict):
@@ -715,24 +716,31 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
 
             if route == "/api/status":
                 try:
-                    payload = self._read_json()
+                    payload = self._read_json(16384)
                     job_id = payload.get("id")
                     if type(job_id) is not int or not 1 <= job_id <= 2**63 - 1:
                         raise ValueError("ID inválido")
-                    status = str(payload.get("status", "")).strip()
+                    status = payload.get("status")
+                    if status not in STATUSES:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Status inválido."})
+                        return
+                    raw_progress = payload.get("progress", {})
+                    if not isinstance(raw_progress, dict):
+                        raise ValueError("Progresso inválido")
+                    changes = CandidacyProgress.model_validate(raw_progress)
                 except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Payload invalido."})
-                    return
-
-                if status not in STATUSES:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Status invalido."})
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Confira o ID, as datas, a etapa e o motivo informado."})
                     return
 
                 settings = Settings.read(config_path.resolve())
                 repo = Repository.for_settings(settings)
                 try:
-                    updated = repo.set_status(job_id, status)
-                    if updated:
+                    try:
+                        progress = repo.update_status(job_id, status, changes)
+                    except ValueError as error:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                        return
+                    if progress is not None:
                         try:
                             write_panel(repo, settings.database.parent, settings)
                         except OSError:
@@ -740,10 +748,10 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
                 finally:
                     repo.db.close()
 
-                self._send_json(
-                    HTTPStatus.OK if updated else HTTPStatus.NOT_FOUND,
-                    {"ok": updated},
-                )
+                if progress is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Vaga não encontrada."})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "status": status, "progress": progress.model_dump(mode="json")})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Rota nao encontrada."})

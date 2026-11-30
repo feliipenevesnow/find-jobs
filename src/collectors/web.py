@@ -8,7 +8,8 @@ from xml.etree import ElementTree
 import httpx
 from bs4 import BeautifulSoup
 
-from src.collectors.base import BaseCollector, content, log, meta, names, parse_time, safe_error, schema_jobs
+from src.collectors.base import (BaseCollector, content, full_posting_text, log, meta, names, parse_time,
+                                   safe_error, schema_job_text, schema_jobs)
 from src.collectors.careers import expired
 from src.collectors.google_forms import NON_JOB, inspect_page, inspect_response
 from src.collectors.public_page import public_page
@@ -95,6 +96,7 @@ def web_posting(url, soup, ctx) -> JobPosting | None:
         if not item.get("title"):
             return None
         description = content(item.get("description"))
+        full_description = full_posting_text(container, schema_job_text(item))
         regions = names(item.get("applicantLocationRequirements"))
         places = item.get("jobLocation") or []
         locations = []
@@ -121,6 +123,7 @@ def web_posting(url, soup, ctx) -> JobPosting | None:
         elif deadline := application_deadline(visible):
             description = f"Prazo de candidatura: {deadline.isoformat()}\n{description}"
         return JobPosting(source="web", url=url, title=item["title"], description=description,
+                          full_description=full_description,
                           company=", ".join(names(item.get("hiringOrganization"))), location=", ".join(regions or locations),
                           applicant_regions=regions, is_remote="TELECOMMUTE" in names(item.get("jobLocationType")),
                           application_url=linked_application(url, container) or native_application,
@@ -137,6 +140,7 @@ def web_posting(url, soup, ctx) -> JobPosting | None:
         return None
     stamp, precision = web_publication(soup, container)
     native_application = embedded_application(url, container)
+    full_description = full_posting_text(container)
     for unrelated in container.select("nav, footer, aside, script, style, form"):
         unrelated.decompose()
     description = content(str(container))
@@ -150,7 +154,7 @@ def web_posting(url, soup, ctx) -> JobPosting | None:
             return None
     return JobPosting(source="web", title=title, url=url, description=description, form_url=form,
                       application_url=linked_application(url, container) or native_application,
-                      published_at=stamp, precision=precision if stamp else "first_seen")
+                      full_description=full_description, published_at=stamp, precision=precision if stamp else "first_seen")
 
 
 class WebSearch(BaseCollector):

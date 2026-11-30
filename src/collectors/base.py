@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
@@ -12,9 +13,12 @@ from bs4 import BeautifulSoup
 
 from src.core.config import Settings
 from src.core.forms import BR, google_form_url
-from src.core.models import JobPosting, Precision
+from src.core.models import JobPosting, Precision, normalized
 
 log = logging.getLogger("coleta")
+NOISE_SELECTORS = 'nav, footer, script, style, noscript, template, svg, [hidden], [aria-hidden="true"]'
+HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
+BLOCK_TAGS = ("p", "br", "li", "div", "dt", "dd", "tr", "hr", "section", "blockquote")
 
 
 def meta(soup: BeautifulSoup, key: str) -> str:
@@ -22,17 +26,81 @@ def meta(soup: BeautifulSoup, key: str) -> str:
     return element.get("content", "").strip() if element else ""
 
 
-def content(value: str | None) -> str:
-    if not value:
-        return ""
-    soup = BeautifulSoup(value, "html.parser")
+def _extract_text(soup: BeautifulSoup) -> str:
     for anchor in soup.select("a[href]"):
         url = google_form_url(anchor["href"])
         if url and url not in anchor.get_text():
             anchor.append(" " + url)
-    for tag in soup.find_all(["p", "br", "li", "div"]):
+    for tag in soup.find_all(HEADING_TAGS):
+        tag.insert_before("\n")
         tag.append("\n")
-    return soup.get_text(" ").strip()
+    for tag in soup.find_all(BLOCK_TAGS):
+        if tag.name == "br":
+            tag.replace_with("\n")
+        else:
+            tag.append("\n")
+    return "\n".join(
+        re.sub(r"[ \t]+", " ", line).strip()
+        for line in soup.get_text(" ").splitlines()
+        if line.strip()
+    )
+
+
+def content(value: str | None) -> str:
+    if not value:
+        return ""
+    soup = BeautifulSoup(value, "html.parser")
+    for element in soup.select("script, style, noscript, template"):
+        element.decompose()
+    return _extract_text(soup)
+
+
+def full_posting_text(container, structured: str = "") -> str:
+    """Preserva texto público visível e trechos exclusivos da descrição estruturada."""
+    if not container:
+        return structured.strip()
+    article = BeautifulSoup(str(container), "html.parser")
+    for element in article.select(NOISE_SELECTORS):
+        element.decompose()
+    visible = _extract_text(article)
+    if not visible:
+        return structured.strip()
+    seen = f" {normalized(visible)} "
+    missing = [
+        cleaned
+        for line in structured.splitlines()
+        if (cleaned := re.sub(r"[ \t]+", " ", line).strip())
+        and (key := normalized(cleaned))
+        and f" {key} " not in seen
+    ]
+    return "\n\n".join([visible, "\n".join(missing)]) if missing else visible
+
+
+def _schema_text(value: Any) -> str:
+    if isinstance(value, str):
+        return content(value)
+    if isinstance(value, list):
+        return "\n".join(text for entry in value if (text := _schema_text(entry)))
+    if isinstance(value, dict):
+        return "\n".join(text for key in ("name", "description") if (text := _schema_text(value.get(key))))
+    return ""
+
+
+def schema_job_text(item: dict[str, Any]) -> str:
+    """Combina a descrição estruturada do JSON-LD com campos complementares do anúncio."""
+    base = content(item.get("description")) if isinstance(item.get("description"), str) else _schema_text(item.get("description"))
+    sections = [base] if base else []
+    seen = f" {normalized(base)} " if base else " "
+    for field in ("responsibilities", "qualifications", "skills", "experienceRequirements", "educationRequirements", "jobBenefits"):
+        text = _schema_text(item.get(field))
+        if not text:
+            continue
+        missing = [line for line in text.splitlines() if (key := normalized(line)) and f" {key} " not in seen]
+        if missing:
+            block = "\n".join(missing)
+            sections.append(block)
+            seen += normalized(block) + " "
+    return "\n\n".join(sections)
 
 
 def parse_time(value: str | None) -> tuple[datetime | None, Precision]:

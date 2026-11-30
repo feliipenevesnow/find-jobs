@@ -9,7 +9,8 @@ from xml.etree import ElementTree
 import httpx
 from bs4 import BeautifulSoup
 
-from src.collectors.base import BR, BaseCollector, content, log, names, parse_time, safe_error, schema_jobs
+from src.collectors.base import (BR, BaseCollector, content, full_posting_text, log, names, parse_time,
+                                   safe_error, schema_job_text, schema_jobs)
 from src.core.forms import application_form, google_form_url
 from src.core.models import JobPosting
 from src.filters.rules import contains_any
@@ -100,13 +101,18 @@ class Amazon(BaseCollector):
                 except ValueError:
                     posted = None
                 location = row.get("location") or row.get("normalized_location") or ""
+                sections = []
+                if summary := content(row.get("description") or row.get("description_short")):
+                    sections.append(summary)
+                if basic := content(row.get("basic_qualifications")):
+                    sections.append("Basic qualifications\n" + basic)
+                if preferred := content(row.get("preferred_qualifications")):
+                    sections.append("Preferred qualifications\n" + preferred)
                 yield JobPosting(source=self.name, title=row["title"], company="Amazon", location=location,
                                  is_remote=bool(re.search(r"\bvirtual\b", location, re.I)),
                                  level="intern" if row.get("is_intern") is True else "",
                                  url=urljoin("https://www.amazon.jobs", row["job_path"]),
-                                 description="\n".join((content(row.get("description")),
-                                                        "Basic qualifications\n" + content(row.get("basic_qualifications")),
-                                                        "Preferred qualifications\n" + content(row.get("preferred_qualifications")))),
+                                 description="\n\n".join(sections),
                                  published_at=posted, precision="day" if posted else "unknown")
             if len(rows) < size:
                 break
@@ -137,7 +143,7 @@ class Himalayas(BaseCollector):
                 yield JobPosting(source=self.name, title=row["title"], url=form or url, form_url=form, company=row.get("companyName") or "",
                                  location=", ".join(regions) or "Mundial", applicant_regions=regions,
                                  level=" ".join(row.get("seniority") or []), workplace="remote", is_remote=True,
-                                 description=content(row.get("description")), precision="updated",
+                                 description=content(row.get("description") or row.get("excerpt")), precision="updated",
                                  updated_at=datetime.fromtimestamp(row["pubDate"], timezone.utc))
                 if len(seen) >= limit:
                     return
@@ -208,6 +214,12 @@ class ProgramaThor(BaseCollector):
             if not item.get("title") or expired(item.get("validThrough"), self.ctx.now):
                 continue
             description = content(item.get("description"))
+            container = (
+                detail_soup.select_one("article")
+                or detail_soup.select_one("main")
+                or detail_soup.select_one(".wrapper-content-job-show")
+                or detail_soup.select_one('[itemprop="description"]:not(meta)')
+            )
             form = application_form(description) or application_form(content(detail.text))
             stamp, precision = parse_time(item.get("datePosted"))
             regions = names(item.get("applicantLocationRequirements"))
@@ -221,6 +233,7 @@ class ProgramaThor(BaseCollector):
                 is_remote="TELECOMMUTE" in names(item.get("jobLocationType")),
                 form_url=form,
                 description=description,
+                full_description=full_posting_text(container, schema_job_text(item)),
                 published_at=stamp,
                 precision=precision,
             )

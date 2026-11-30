@@ -1,15 +1,18 @@
 import asyncio
 import json
+import sys
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import StringIO
 
 import httpx
 import pytest
 from rich.console import Console
 
+import main
 from src.collectors.base import BaseCollector
 from src.core.hunt import hunt
+from src.core.models import REJECTION_STAGES, CandidacyProgress, Decision
 from src.storage.repository import Repository
 
 
@@ -131,3 +134,149 @@ def test_user_window_applies_to_form_queries_checks_and_results(hours, extend, a
         assert asyncio.run(hunt(settings, repo, hours, False, True, Console(file=StringIO()), extend_forms=extend)) == 0
         assert len(list(repo.visible_approved())) == len(calls) == approved
         assert repo.last_hunt()["hours"] == hours
+
+
+def test_cli_status_updates_dates_clears_fields_handles_rejections_and_validation_errors(
+    tmp_path, monkeypatch, settings, job, now
+):
+    settings.database = tmp_path / "cli_status.db"
+    settings.resume = tmp_path / "curriculo.md"
+    settings.resume.write_text("Experiência com Python, Git e SQL.", encoding="utf-8")
+    monkeypatch.setattr(main.Settings, "read", lambda _: settings)
+
+    with closing((repo := Repository.for_settings(settings)).db):
+        job_id = repo.record(job, Decision(eligible=True, reason="ok", score=8.5), now)
+
+    def run_cli(*argv: str) -> tuple[int, str]:
+        buf = StringIO()
+        monkeypatch.setattr(main, "Console", lambda **kw: Console(file=buf, width=200, **kw))
+        monkeypatch.setattr(sys, "argv", ["main.py", *argv])
+        code = main.main()
+        return code, buf.getvalue()
+
+    # 1) Ciclo com datas acumuladas via atualizações parciais.
+    code, out = run_cli("--status", str(job_id), "entrevista", "--entrevista-em", "2026-11-26")
+    assert code == 0 and "Registro atualizado." in out
+    code, _ = run_cli("--status", str(job_id), "case", "--case-em", "2026-11-28")
+    assert code == 0
+    code, _ = run_cli("--status", str(job_id), "segunda_entrevista", "--segunda-entrevista-em", "2026-12-01")
+    assert code == 0
+
+    with closing((repo := Repository(settings.database)).db):
+        row = repo.latest()[0]
+        assert row["status"] == "segunda_entrevista"
+        saved = CandidacyProgress.model_validate_json(row["progress"])
+        assert saved.entrevista_em == date(2026, 11, 26)
+        assert saved.case_em == date(2026, 11, 28)
+        assert saved.segunda_entrevista_em == date(2026, 12, 1)
+
+    # 2) Limpar data com string vazia preserva as demais datas.
+    code, _ = run_cli("--status", str(job_id), "segunda_entrevista", "--entrevista-em", "")
+    assert code == 0
+    with closing((repo := Repository(settings.database)).db):
+        saved = CandidacyProgress.model_validate_json(repo.latest()[0]["progress"])
+        assert saved.entrevista_em is None
+        assert saved.case_em == date(2026, 11, 28)
+        assert saved.segunda_entrevista_em == date(2026, 12, 1)
+
+    # 3) Erro limpo (exit code 1, sem traceback) quando status='reprovada' não informa etapa.
+    code, out = run_cli("--status", str(job_id), "reprovada")
+    assert code == 1 and "Selecione a etapa da reprovação." in out
+
+    # 4) Erro limpo quando a data é inválida.
+    code, out = run_cli("--status", str(job_id), "entrevista", "--entrevista-em", "26/11/2026")
+    assert code == 1 and "Falha:" in out
+    code, out = run_cli("--status", str(job_id), "entrevista", "--entrevista-em", "2026-02-30")
+    assert code == 1 and "Falha:" in out
+
+    # 5) Reprovação válida em todas as etapas de REJECTION_STAGES (incluindo 'candidatado') e limpeza de motivo com "".
+    for stage in REJECTION_STAGES:
+        code, _ = run_cli(
+            "--status", str(job_id), "reprovada",
+            "--etapa-reprovacao", stage,
+            "--motivo-reprovacao", f"Feedback na etapa {stage}",
+        )
+        assert code == 0
+        with closing((repo := Repository(settings.database)).db):
+            saved = CandidacyProgress.model_validate_json(repo.latest()[0]["progress"])
+            assert saved.etapa_reprovacao == stage
+            assert saved.motivo_reprovacao == f"Feedback na etapa {stage}"
+
+    code, _ = run_cli("--status", str(job_id), "reprovada", "--motivo-reprovacao", "")
+    assert code == 0
+    with closing((repo := Repository(settings.database)).db):
+        saved = CandidacyProgress.model_validate_json(repo.latest()[0]["progress"])
+        assert saved.etapa_reprovacao == REJECTION_STAGES[-1]
+        assert saved.motivo_reprovacao is None
+
+    # 6) ID inexistente retorna 1; etapa fora de REJECTION_STAGES falha no parser com código não-zero.
+    code, out = run_cli("--status", "99999", "candidatado")
+    assert code == 1 and "Nenhum registro" in out
+
+    monkeypatch.setattr(sys, "argv", ["main.py", "--status", str(job_id), "reprovada", "--etapa-reprovacao", "invalida"])
+    with pytest.raises(SystemExit) as exc:
+        main.main()
+    assert exc.value.code != 0
+
+
+def test_cli_list_includes_tracked_jobs_after_closure_and_formats_progress(tmp_path, monkeypatch, settings, job, now):
+    settings.database = tmp_path / "cli_list.db"
+    settings.resume = tmp_path / "curriculo.md"
+    settings.resume.write_text("Experiência com Python, Git e SQL.", encoding="utf-8")
+    monkeypatch.setattr(main.Settings, "read", lambda _: settings)
+
+    allowed = Decision(eligible=True, reason="ok", score=8.5)
+    with closing((repo := Repository.for_settings(settings)).db):
+        j_interview = job.model_copy(update={"url": "https://empresa.test/jobs/1", "title": "Dev Mobile Entrevista"})
+        j_rejected = job.model_copy(update={"url": "https://empresa.test/jobs/2", "title": "Dev Backend Reprovada"})
+        j_discarded = job.model_copy(update={"url": "https://empresa.test/jobs/3", "title": "Dev Front Descartada"})
+        j_untracked = job.model_copy(update={"url": "https://empresa.test/jobs/4", "title": "Dev Encerrada Sem Acompanhamento"})
+
+        id_interview = repo.record(j_interview, allowed, now)
+        id_rejected = repo.record(j_rejected, allowed, now)
+        id_discarded = repo.record(j_discarded, allowed, now)
+        repo.record(j_untracked, allowed, now)
+
+        repo.update_status(
+            id_interview,
+            "segunda_entrevista",
+            CandidacyProgress(
+                entrevista_em=date(2026, 11, 26),
+                case_em=date(2026, 11, 28),
+                segunda_entrevista_em=date(2026, 12, 1),
+            ),
+        )
+        repo.update_status(
+            id_rejected,
+            "reprovada",
+            CandidacyProgress(etapa_reprovacao="candidatado", motivo_reprovacao="Vaga congelada [interno]"),
+        )
+        repo.update_status(id_discarded, "descartada")
+
+        # Reclassifica/encerra todas para garantir que --list usa panel_jobs() e mantém apenas as acompanhadas.
+        closed = Decision(eligible=False, reason="Candidaturas encerradas no anúncio")
+        repo.record(j_interview.model_copy(update={"workplace": "hybrid", "is_remote": False}), closed, now)
+        repo.record(j_rejected, closed, now)
+        repo.record(j_discarded, closed, now)
+        repo.record(j_untracked, closed, now)
+
+    buf = StringIO()
+    monkeypatch.setattr(main, "Console", lambda **kw: Console(file=buf, width=220, **kw))
+    monkeypatch.setattr(sys, "argv", ["main.py", "--list"])
+    assert main.main() == 0
+    output = buf.getvalue()
+
+    assert "Dev Mobile Entrevista" in output
+    assert "Segunda entrevista" in output
+    assert "Entrevista: 26/11/2026" in output
+    assert "Case: 28/11/2026" in output
+    assert "Segunda entrevista: 01/12/2026" in output
+
+    assert "Dev Backend Reprovada" in output
+    assert "Reprovada (Candidatura enviada)" in output
+    assert "Motivo: Vaga congelada [interno]" in output
+
+    assert "Dev Front Descartada" in output
+    assert "Descartada" in output
+
+    assert "Dev Encerrada Sem Acompanhamento" not in output
