@@ -163,7 +163,7 @@ def test_refresh_closed_form_preserves_an_independent_career_page(tmp_path, sett
     ctx = Context(settings, now, 36, None, set(), None)
     with closing((repo := Repository(tmp_path / "db")).db):
         direct = job.model_copy(update={"url": form, "form_url": form, "source": "web", "precision": "first_seen"})
-        portal = job.model_copy(update={"form_url": form, "title": "Outro Dev Jr"})
+        portal = job.model_copy(update={"url": "https://empresa.gupy.io/jobs/123", "form_url": form, "title": "Outro Dev Jr"})
         for item in (direct, portal):
             repo.record(item, Decision(eligible=True, reason="local", score=8), now)
         asyncio.run(runner.refresh_saved_forms(ctx, repo, {}))

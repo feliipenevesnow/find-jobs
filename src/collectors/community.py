@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from bs4 import BeautifulSoup
 
 from src.collectors.base import BaseCollector, content, parse_time
-from src.core.forms import application_form
+from src.core.forms import application_forms, form_alias_pair
 from src.core.models import JobPosting
 from src.filters.rules import contains_any
 
@@ -65,9 +65,10 @@ class Communities(BaseCollector):
                     return
                 description = content(str(body))
                 lines = [line.strip() for line in description.splitlines() if line.strip()]
-                form = application_form(description)
+                candidates = application_forms(description)
+                form = next(iter(candidates)) if len(candidates) == 1 else None
                 title = announcement_title(lines, self.ctx.settings.roles)
-                if not title and form and lines:
+                if not title and (form or form_alias_pair(candidates)) and lines:
                     title = lines[0][:200]
                 if title:
                     tags = " ".join(re.findall(r"#([\w-]+)", description))

@@ -16,6 +16,7 @@ import httpx
 from src.core.config import AiBudget
 from src.core.models import Analysis, Decision, JobPosting, plain
 from src.filters import decision_api
+from src.filters.profile import has_term
 from src.filters.workplace import workplace
 from src.storage.repository import Repository
 
@@ -33,10 +34,12 @@ SYSTEM = (
 )
 PRIORITY = re.compile(r"requisit|obrigat|exigi|required|qualific|experien|skills|matricula|formatura|graduac|disponib|ingles|must.have")
 CONTACT = re.compile(r"https?://\S+|www\.\S+|[\w.+-]+@[\w.-]+\.\w+|(?<!\d)(?:\+?55[ .-]?)?\(?\d{2}\)?[ .-]?\d{4,5}[ .-]?\d{4}(?!\d)|\b\d{3}\.\d{3}\.\d{3}-\d{2}\b", re.I)
+PERSONAL_FIELD = re.compile(r"^(?:nome(?: completo)?|name|endereco|address|cpf|rg|data de nascimento|contato)\s*:", re.I)
 
 
 def profile_text(value: str) -> str:
-    lines = [line for line in value.splitlines() if not line.lstrip().startswith("# ")]
+    lines = [line for line in value.splitlines()
+             if not line.lstrip().startswith("# ") and not PERSONAL_FIELD.match(plain(line.lstrip(" *-	")))]
     return CONTACT.sub("", "\n".join(lines))
 
 
@@ -71,23 +74,30 @@ def compact_input(resume: str, job: JobPosting, result: Decision, *, include_sou
     details = job.profile_details
     skills = [str(s)[:70] for s in result.skills[:20]]
     terms = [plain(s) for s in skills]
-    proof = [{"kind": e.kind, "fact": profile_text(e.fact)[:240], "terms": [t[:60] for t in e.terms[:6]]}
-             for e in result.evidence[:3]]
+    profile = profile_text(resume)
+    evidence_terms = {plain(term) for e in result.evidence for term in e.terms}
+    matched = [skill for skill in skills if has_term(profile, skill) or plain(skill) in evidence_terms]
     if include_sources:
-        for item, evidence in zip(proof, result.evidence):
-            item["source"] = evidence.source[:100]
-    return {"curriculo": excerpt(profile_text(resume), 1050, terms), "evidencias_selecionadas": proof,
+        proof = [{"kind": e.kind, "fact": profile_text(e.fact)[:240], "terms": [t[:60] for t in e.terms[:6]],
+                  "source": e.source[:100]} for e in result.evidence[:3]]
+    else:
+        proof = [{"kind": e.kind, "terms": selected} for e in result.evidence[:3]
+                 if (selected := [skill for skill in matched if any(plain(t) == plain(skill) for t in e.terms)])]
+    summary = excerpt(profile, 1050, terms) if include_sources else ", ".join(matched)
+    return {"curriculo": summary, "evidencias_selecionadas": proof,
             "titulo": details.title[:220], "nivel": job.level[:80], "local": job.location[:120], "remoto": workplace(details)[0] == "remote",
-            "competencias_em_comum": skills, "descricao": excerpt(CONTACT.sub("", details.description), 2600, terms)}
+            "competencias_em_comum": matched, "tecnologias_da_vaga": skills,
+            "descricao": excerpt(CONTACT.sub("", details.description), 2600, terms)}
 
 
-def request_for(provider: str, model: str, context: dict, result: Decision):
+def request_for(provider: str, model: str, context: dict):
     payload = packed(context)
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": payload}]
     if provider == "gemini":
         base = "https://generativelanguage.googleapis.com/v1beta/"
         if model == decision_api.MODEL:
-            questions, candidates = decision_api.questions_for(context["titulo"] + " " + context["descricao"], result.skills)
+            questions, candidates = decision_api.questions_for(context["titulo"] + " " + context["descricao"],
+                                                                context["competencias_em_comum"])
             return base + "decisions", {"model": model, "input": payload, "questions": questions}, candidates
         return base + "models/" + quote(model, safe="") + ":generateContent", {
             "systemInstruction": {"parts": [{"text": SYSTEM}]}, "contents": [{"role": "user", "parts": [{"text": payload}]}],
@@ -140,7 +150,7 @@ async def assess(client: httpx.AsyncClient, provider: str, resume: str, job: Job
         return fallback
     remote = provider != "ollama"
     context = compact_input(resume, job, result, include_sources=not remote)
-    url, body, candidates = request_for(provider, model, context, result)
+    url, body, candidates = request_for(provider, model, context)
     decisions = provider == "gemini" and model == decision_api.MODEL
     key = os.getenv(provider.upper() + "_API_KEY", "").strip()
     headers = {"x-goog-api-key": key} if provider == "gemini" else ({"Authorization": "Bearer " + key} if remote else {})
@@ -172,7 +182,8 @@ async def assess(client: httpx.AsyncClient, provider: str, resume: str, job: Job
         count = usage.get("total_tokens", usage.get("totalTokenCount"))
         used = count if type(count) is int and count > 0 else None
         if decisions:
-            analysis = decision_api.as_analysis(data, result, candidates)
+            confirmed = result.model_copy(update={"skills": context["competencias_em_comum"]})
+            analysis = decision_api.as_analysis(data, confirmed, candidates)
         else:
             if provider == "gemini":
                 text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought"))
@@ -181,6 +192,8 @@ async def assess(client: httpx.AsyncClient, provider: str, resume: str, job: Job
             else:
                 text = data["choices"][0]["message"]["content"]
             analysis = parse_analysis(text)
+            confirmed = {plain(skill) for skill in context["competencias_em_comum"]}
+            analysis = analysis.model_copy(update={"skills_match": [s for s in analysis.skills_match if plain(s) in confirmed]})
     except httpx.HTTPStatusError as error:
         status = error.response.status_code
         if repo is not None and remote and status in (401, 403, 404, 429):

@@ -134,10 +134,14 @@ def test_invalid_classification_falls_back_with_reported_usage(tmp_path, job, de
 def test_compact_context_selects_late_requirements_and_removes_contacts(job, decision):
     job.description = "\n".join(f"Informações sobre o escritório {i}. " * 6 for i in range(100))
     job.description += "\nRequisito obrigatório: SQL e Kubernetes.\nRequisito obrigatório: SQL e Kubernetes."
-    decision.evidence = [Evidence(kind="Projeto", fact="Criei uma API. https://projeto.test", source="Pasta privada", terms=["SQL"])]
+    decision.skills = ["SQL", "Java"]
+    decision.evidence = [Evidence(kind="Projeto", fact="Pessoa Fictícia da Rua Exemplo criou uma API. https://projeto.test",
+                                  source="Pasta privada", terms=["SQL"])]
     profile = "# Nome Sobrenome\nCurso de SQL. contato@exemplo.test +55 (11) 99999-1234\n" + "Portfólio. " * 300
     context = compact_input(profile, job, decision)
     assert len(context["descricao"]) <= 2600 and context["descricao"].count("SQL e Kubernetes") == 1
     assert len(context["curriculo"]) <= 1050 and "SQL" in context["curriculo"]
+    assert context["competencias_em_comum"] == ["SQL"] and context["tecnologias_da_vaga"] == ["SQL", "Java"]
     serialized = json.dumps(context, ensure_ascii=False)
-    assert all(s not in serialized for s in ["Nome Sobrenome", "contato@", "99999", "projeto.test", "Pasta privada"])
+    assert all(s not in serialized for s in ["Nome Sobrenome", "contato@", "99999", "projeto.test", "Pasta privada",
+                                             "Pessoa Fictícia", "Rua Exemplo"])

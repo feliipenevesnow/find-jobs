@@ -36,7 +36,16 @@ REMOTE_TEXT = re.compile(
     r"|\b(?:trabalhe de (?:casa|qualquer lugar)|work from anywhere)\b", re.M)
 BR_REGION = re.compile(r"\b(?:bra[sz]il|br|bra|latam|latin america|america latina|south america|america do sul|americas|amer|worldwide|global|mundial|anywhere|qualquer lugar)\b")
 FOREIGN = r"(?:united states|usa|us|u\.s\.?|eua|estados unidos|canada|united kingdom|uk|europe|europa|emea|apac|india|germany|portugal|australia|argentina|chile|uruguai|uruguay|paraguai|paraguay|colombia|mexico|peru|bolivia|equador|ecuador|venezuela)"
-FOREIGN_ONLY = re.compile(rf"\b{FOREIGN}[- ]only\b|\b(?:only (?:in|within)|must (?:reside|live|be (?:located|based)) in|residir (?:em|nos?|nas?)|(?:apenas|somente|exclusivamente) (?:em|nos?|nas?|para residentes (?:em|nos?|nas?)))\s+(?:(?:the|os)\s+)?{FOREIGN}\b")
+FOREIGN_ONLY = re.compile(
+    rf"\b{FOREIGN}[- ]only\b|\b(?:only (?:in|within)|must (?:reside|live|be (?:located|based)) in|"
+    rf"residir (?:em|nos?|nas?)|(?:apenas|somente|exclusivamente) (?:em|nos?|nas?)|"
+    rf"para (?:residentes|candidatos residentes|pessoas residentes) (?:em|nos?|nas?)|"
+    rf"for (?:residents|candidates based|applicants based) in)\s+(?:(?:the|os)\s+)?{FOREIGN}\b"
+)
+BRAZIL_ALTERNATIVE = re.compile(
+    rf"(?:(?:\s*[,/]|\s+(?:or|and|ou|e))\s*(?:{FOREIGN}\b))*"
+    r"(?:\s*[,/]|\s+(?:or|and|ou|e))\s*(?:(?:no|em|in)\s+)?bra[sz]il\b"
+)
 OPTIONAL_PRESENCE = re.compile(
     r"\b(?:nao (?:e |sera )?(?:necessari[oa]|obrigatori[oa]|exigid[oa])|sem (?:necessidade|obrigacao))"
     r"[^.!?;\n]{0,90}\b(?:presencial(?:mente)?|escritorio)\b"
@@ -78,12 +87,15 @@ def available_from_brazil(job: JobDetails) -> bool:
     if regions and not BR_REGION.search(regions):
         return False
     location = plain(job.location)
-    if not BR_REGION.search(location) and re.search(rf"\b{FOREIGN}\b", location):
-        return False
     text = plain(job.title + "\n" + job.description)
     if re.search(r"\b(?:exclud(?:es|ing)|except|exceto|menos)\s+(?:o\s+)?bra[sz]il\b", text + " " + location):
+        return False
+    restrictions = list(FOREIGN_ONLY.finditer(text + "\n" + location))
+    if restrictions:
+        return all(BRAZIL_ALTERNATIVE.match(match.string, match.end()) for match in restrictions)
+    if not BR_REGION.search(location) and re.search(rf"\b{FOREIGN}\b", location):
         return False
     designation = plain(job.title) + " " + location
     if not BR_REGION.search(designation) and re.search(rf"\bremote\s*[-(/|: ]+\s*{FOREIGN}\b", designation):
         return False
-    return not FOREIGN_ONLY.search(text)
+    return True

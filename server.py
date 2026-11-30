@@ -44,6 +44,7 @@ SERVER_STATE = {
     "last_attempt_ts": 0.0,
     "last_error": None,
     "current_reason": None,
+    "panel_updated": False,
 }
 
 LIVE_UI_SNIPPET = """
@@ -52,6 +53,7 @@ LIVE_UI_SNIPPET = """
   .hunt-form select, .hunt-form input, .hunt-btn { min-height: 2.4rem; }
   .hunt-form input { max-width: 6rem; }
   .hunt-message { color: var(--muted); font-size: .85rem; }
+  .hunt-message[data-warning="true"] { color: #8a3b1b; }
   .hunt-btn {
     appearance: none;
     border: 1px solid var(--pine);
@@ -97,6 +99,7 @@ LIVE_UI_SNIPPET = """
 (function() {
   const JOBS_MAP = __JOBS_MAP_JSON__;
   const INITIAL_HUNTING = __INITIAL_HUNTING__;
+  const LAST_HUNT_ERROR = __LAST_HUNT_ERROR__;
   const ALARM_INFO = __ALARM_INFO_JSON__;
   const LABELS = __STATUS_LABELS_JSON__;
 
@@ -153,6 +156,21 @@ LIVE_UI_SNIPPET = """
     tools.appendChild(scLabel);
   }
 
+  const panelFilters = ['search', 'period', 'form-filter', 'sort', 'status-filter', 'min-score-filter']
+    .map(id => document.getElementById(id)).filter(Boolean);
+  const refreshed = history.state?.findJobsRefresh;
+  if (refreshed) {
+    for (const input of panelFilters) {
+      const value = refreshed.filters[input.id];
+      if (value !== undefined && (!input.options || Array.from(input.options).some(option => option.value === value))) {
+        input.value = value;
+      }
+    }
+    const state = { ...history.state };
+    delete state.findJobsRefresh;
+    history.replaceState(state, '');
+  }
+
   const bar = document.querySelector('.bar');
   if (bar) {
     const stamp = bar.querySelector('.stamp');
@@ -184,6 +202,12 @@ LIVE_UI_SNIPPET = """
     const btn = form.querySelector('button');
     const period = form.elements.period;
     const hours = form.elements.hours;
+    function showMessage(text, warning = false) {
+      message.textContent = text;
+      message.dataset.warning = String(warning);
+    }
+    const previousError = refreshed ? refreshed.error : LAST_HUNT_ERROR;
+    if (previousError && !INITIAL_HUNTING) showMessage(previousError, true);
     period.addEventListener('change', () => {
       hours.disabled = period.value !== 'custom';
       hours.parentElement.hidden = hours.disabled;
@@ -198,17 +222,33 @@ LIVE_UI_SNIPPET = """
       period.disabled = true;
       hours.disabled = true;
       btn.textContent = 'Buscando nos portais...';
-      const timer = setInterval(async () => {
+      async function poll() {
         try {
-          const res = await fetch('/api/status', { cache: 'no-store' });
-          if (!res.ok) return;
+          const res = await fetch('/api/hunt', { cache: 'no-store' });
+          if (!res.ok) throw new Error('Falha ao consultar a busca');
           const data = await res.json();
           if (!data.hunting) {
-            clearInterval(timer);
-            window.location.reload();
+            if (data.panel_updated) {
+              const filters = Object.fromEntries(panelFilters.map(input => [input.id, input.value]));
+              history.replaceState({ ...history.state, findJobsRefresh: { filters, error: data.last_error } }, '');
+              window.location.reload();
+              return;
+            }
+            showMessage(data.last_error || 'A busca terminou sem atualizar o painel.', true);
+            polling = false;
+            btn.disabled = false;
+            period.disabled = false;
+            hours.disabled = period.value !== 'custom';
+            btn.textContent = '↻ Buscar vagas agora';
+            return;
           }
-        } catch (_) {}
-      }, 3000);
+          showMessage('');
+        } catch (_) {
+          showMessage('Não foi possível consultar a busca. Tentando novamente…', true);
+        }
+        setTimeout(poll, 3000);
+      }
+      setTimeout(poll, 3000);
     }
 
     if (INITIAL_HUNTING) startPolling();
@@ -216,7 +256,7 @@ LIVE_UI_SNIPPET = """
     form.addEventListener('submit', async event => {
       event.preventDefault();
       const value = period.value === 'custom' ? hours.valueAsNumber : Number(period.value);
-      message.textContent = '';
+      showMessage('');
       btn.disabled = true;
       btn.textContent = 'Iniciando busca...';
       try {
@@ -228,13 +268,13 @@ LIVE_UI_SNIPPET = """
         if (res.ok) {
           startPolling();
         } else if (res.status === 409) {
-          message.textContent = 'Já há uma busca em andamento. Aguarde para iniciar outra.';
+          showMessage('Já há uma busca em andamento. Aguarde para iniciar outra.');
           startPolling();
         } else {
-          message.textContent = (await res.json()).error;
+          showMessage((await res.json()).error, true);
         }
       } catch (_) {
-        message.textContent = 'Falha ao iniciar a busca. Verifique a conexão com o servidor.';
+        showMessage('Falha ao iniciar a busca. Verifique a conexão com o servidor.', true);
       } finally {
         if (!polling) {
           btn.disabled = false;
@@ -281,8 +321,8 @@ LIVE_UI_SNIPPET = """
   for (const card of document.querySelectorAll('.job')) {
     const openLink = card.querySelector('a.open');
     const actions = card.querySelector('.actions');
-    if (!openLink || !actions) continue;
-    const info = JOBS_MAP[openLink.getAttribute('href')];
+    if (!actions) continue;
+    const info = JOBS_MAP[card.dataset.url ?? openLink?.getAttribute('href')];
     if (!info) continue;
     card.dataset.status = info.status;
     const statusLabel = card.querySelector('.status-label');
@@ -332,9 +372,13 @@ LIVE_UI_SNIPPET = """
       }
     });
 
-    actions.replaceChild(rightBox, openLink);
     rightBox.appendChild(select);
-    rightBox.appendChild(openLink);
+    if (openLink) {
+      actions.replaceChild(rightBox, openLink);
+      rightBox.appendChild(openLink);
+    } else {
+      actions.appendChild(rightBox);
+    }
     actions.after(feedback);
   }
 
@@ -423,6 +467,7 @@ def _run_locked_hunt(config_path: Path, hours_override: int | None, alarm_slot: 
     SERVER_STATE["last_attempt_ts"] = time.time()
     SERVER_STATE["last_error"] = None
     SERVER_STATE["current_reason"] = alarm_slot or "manual"
+    SERVER_STATE["panel_updated"] = False
 
     repo = None
     try:
@@ -440,6 +485,7 @@ def _run_locked_hunt(config_path: Path, hours_override: int | None, alarm_slot: 
                 cp = repo.checkpoint(alarm_slot)
                 if cp and cp.astimezone(BR).date() == datetime.now(BR).date():
                     write_panel(repo, settings.database.parent, settings)
+                    SERVER_STATE["panel_updated"] = True
                     return True
             log.info("Iniciando coleta de vagas (motivo=%s, janela=%dh)...", SERVER_STATE["current_reason"], hours)
             code = asyncio.run(hunt(settings, repo, hours, False, skip_ai, console, extend_forms=extend_forms))
@@ -447,6 +493,7 @@ def _run_locked_hunt(config_path: Path, hours_override: int | None, alarm_slot: 
             if complete and alarm_slot:
                 repo.complete(alarm_slot, datetime.now(timezone.utc))
             write_panel(repo, settings.database.parent, settings)
+            SERVER_STATE["panel_updated"] = True
         if code != 0:
             SERVER_STATE["last_error"] = "Nenhuma fonte respondeu à busca."
         elif not complete:
@@ -504,6 +551,7 @@ def render_live_panel(config_path: Path, auto_hunt: bool = True) -> bytes:
         .replace("__STATUS_LABELS_JSON__", json.dumps(STATUS_LABELS, ensure_ascii=False))
         .replace("__JOBS_MAP_JSON__", json.dumps(jobs_map, ensure_ascii=False).replace("</", "<\\/"))
         .replace("__INITIAL_HUNTING__", "true" if HUNT_LOCK.locked() else "false")
+        .replace("__LAST_HUNT_ERROR__", json.dumps(SERVER_STATE["last_error"], ensure_ascii=False).replace("</", "<\\/"))
         .replace("__DEFAULT_HOURS__", str(settings.hours))
         .replace("__MAX_HOURS__", str(MAX_SEARCH_HOURS))
         .replace("__ALARM_INFO_JSON__", json.dumps(alarm_info, ensure_ascii=False).replace("</", "<\\/"))
@@ -548,7 +596,8 @@ def check_and_fire_alarms(config_path: Path) -> None:
         return
 
     # 3) Se ligou antes das 08:00 e ainda não tem histórico salvo, garante uma coleta inicial
-    if not has_approved and not morning_done and (time.time() - SERVER_STATE["last_attempt_ts"] >= 1800):
+    if (now_br.hour < MORNING_ALARM_HOUR and not has_approved and not morning_done
+            and time.time() - SERVER_STATE["last_attempt_ts"] >= 1800):
         run_hunt_sync(config_path, hours_override=compute_morning_hours(now_br), alarm_slot=None)
 
 
@@ -605,6 +654,14 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
                 self._send_json(HTTPStatus.OK, {"ok": True, "hunting": HUNT_LOCK.locked()}, head_only=head_only)
                 return
 
+            if route == "/api/hunt":
+                self._send_json(HTTPStatus.OK, {
+                    "hunting": HUNT_LOCK.locked(),
+                    "last_error": SERVER_STATE["last_error"],
+                    "panel_updated": SERVER_STATE["panel_updated"],
+                }, head_only=head_only)
+                return
+
             if route == "/api/status":
                 settings = Settings.read(config_path.resolve())
                 _, stats = read_jobs_map_and_stats(settings)
@@ -659,9 +716,11 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
             if route == "/api/status":
                 try:
                     payload = self._read_json()
-                    job_id = int(payload.get("id"))
+                    job_id = payload.get("id")
+                    if type(job_id) is not int or not 1 <= job_id <= 2**63 - 1:
+                        raise ValueError("ID inválido")
                     status = str(payload.get("status", "")).strip()
-                except (ValueError, TypeError, json.JSONDecodeError):
+                except ValueError:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Payload invalido."})
                     return
 

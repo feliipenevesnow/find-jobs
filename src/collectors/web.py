@@ -1,7 +1,8 @@
+import json
 import os
 import re
 from collections.abc import AsyncIterator
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 from xml.etree import ElementTree
 
 import httpx
@@ -11,7 +12,8 @@ from src.collectors.base import BaseCollector, content, log, meta, names, parse_
 from src.collectors.careers import expired
 from src.collectors.google_forms import NON_JOB, inspect_page, inspect_response
 from src.collectors.public_page import public_page
-from src.core.forms import CALENDAR_DATE, application_form, calendar_date, google_form_url
+from src.core.forms import (CALENDAR_DATE, CLOSED_APPLICATION, application_deadline, application_forms, calendar_date,
+                            form_alias_pair, google_form_url)
 from src.core.models import JobPosting, canonical_url, plain
 from src.filters.rules import contains_any
 
@@ -28,6 +30,46 @@ VISIBLE_PUBLICATION = re.compile(
     rf"^\s*(?:(?:vaga aberta )?publicad[oa](?: em)?|data de publicacao|date posted|posted(?: on)?)"
     rf"\s*:?\s*({CALENDAR_DATE})\b", re.M
 )
+APPLY_LABEL = re.compile(r"\b(?:candidate-se|candidatar|inscreva-se|apply now|apply for (?:this|the) (?:job|position))\b")
+APPLY_SUBMIT = re.compile(r"\b(?:send (?:your |an? )?application|submit (?:your |an? )?application|enviar (?:a |sua |o |seu )?(?:candidatura|inscricao|curriculo))\b")
+APPLY_ACTION = re.compile(r"(?:^|[/_-])(?:apply|applications?|candidate-se|candidatura|inscricao)(?=$|[/_.-])")
+
+
+def linked_application(url, container) -> str | None:
+    if not container:
+        return None
+    posting_url = canonical_url(url)
+    for anchor in container.select("a[href]"):
+        if not APPLY_LABEL.search(plain(anchor.get_text(" ", strip=True))):
+            continue
+        try:
+            link = canonical_url(urljoin(url, anchor["href"]))
+        except ValueError:
+            continue
+        if link != posting_url and not google_form_url(link):
+            return link
+    return None
+
+
+def embedded_application(url, container) -> str | None:
+    for form in container.select("form"):
+        if form.has_attr("hidden") or form.find_parent(("nav", "footer", "aside")):
+            continue
+        if not form.select_one('input:not([type=hidden], [type=submit], [disabled]), textarea:not([disabled]), select:not([disabled])'):
+            continue
+        try:
+            action = urlsplit(canonical_url(urljoin(url, form.get("action") or url)))
+        except ValueError:
+            continue
+        if action.hostname in {"forms.gle", "docs.google.com"}:
+            continue
+        controls = [node.get("value", "") or node.get_text(" ", strip=True)
+                    for node in form.select('button:not([disabled]), input[type=submit]:not([disabled])')]
+        labels = plain(" ".join([form.get("aria-label", ""), *controls]))
+        if APPLY_ACTION.search(plain(action.path)) or APPLY_LABEL.search(labels) or APPLY_SUBMIT.search(labels):
+            # O navegador precisa abrir a página que contém o formulário, e não o destino do envio.
+            return canonical_url(url)
+    return None
 
 
 def web_publication(soup, container):
@@ -46,11 +88,11 @@ def web_publication(soup, container):
 def web_posting(url, soup, ctx) -> JobPosting | None:
     if form := google_form_url(url):
         return inspect_page(form, soup, ctx.settings.roles, ctx.now).posting()
-    jobs = list(schema_jobs(soup))
+    jobs = {json.dumps(item, sort_keys=True): item for item in schema_jobs(soup)}
     container = soup.select_one("article") or soup.select_one("main") or soup.body
     if len(jobs) == 1:
-        item = jobs[0]
-        if not item.get("title") or expired(item.get("validThrough"), ctx.now):
+        item = next(iter(jobs.values()))
+        if not item.get("title"):
             return None
         description = content(item.get("description"))
         regions = names(item.get("applicantLocationRequirements"))
@@ -63,13 +105,27 @@ def web_posting(url, soup, ctx) -> JobPosting | None:
         stamp, precision = parse_time(item.get("datePosted"))
         if not stamp:
             stamp, precision = web_publication(soup, container)
-        form = application_form(description)
-        if not form and container and ("forms.gle/" in str(container) or "docs.google.com/forms/" in str(container)):
-            form = application_form(content(str(container)))
+        native_application = embedded_application(url, container) if container else None
+        if container:
+            for unrelated in container.select("nav, footer, aside, script, style, form"):
+                unrelated.decompose()
+        visible = content(str(container)) if container else ""
+        candidates = application_forms(description)
+        if not candidates:
+            candidates = application_forms(visible)
+            if form_alias_pair(candidates):
+                description += "\nCandidatura: " + " ".join(sorted(candidates))
+        form = next(iter(candidates)) if len(candidates) == 1 else None
+        if expired(item.get("validThrough"), ctx.now) or CLOSED_APPLICATION.search(plain(visible)):
+            description += "\nInscrições encerradas."
+        elif deadline := application_deadline(visible):
+            description = f"Prazo de candidatura: {deadline.isoformat()}\n{description}"
         return JobPosting(source="web", url=url, title=item["title"], description=description,
                           company=", ".join(names(item.get("hiringOrganization"))), location=", ".join(regions or locations),
                           applicant_regions=regions, is_remote="TELECOMMUTE" in names(item.get("jobLocationType")),
-                          form_url=form, published_at=stamp, precision="first_seen" if form and not stamp else precision)
+                          application_url=linked_application(url, container) or native_application,
+                          form_url=form, published_at=stamp,
+                          precision="first_seen" if not stamp and (form or form_alias_pair(candidates) or native_application) else precision)
     if jobs or not container:
         return None
     # Sem dados estruturados, exige um anúncio individual com uma ação de candidatura.
@@ -80,17 +136,20 @@ def web_posting(url, soup, ctx) -> JobPosting | None:
     if NON_JOB.search(plain(title)):
         return None
     stamp, precision = web_publication(soup, container)
+    native_application = embedded_application(url, container)
     for unrelated in container.select("nav, footer, aside, script, style, form"):
         unrelated.decompose()
     description = content(str(container))
-    form = application_form(description)
-    if not form:
+    candidates = application_forms(description)
+    form = next(iter(candidates)) if len(candidates) == 1 else None
+    if not (form or form_alias_pair(candidates)):
         if not contains_any(title, ctx.settings.roles):
             return None
-        apply_label = re.compile(r"\b(?:candidate-se|candidatar|inscreva-se|apply now|apply for (?:this|the) (?:job|position))\b")
-        if not stamp or not any(apply_label.search(plain(a.get_text(" ", strip=True))) for a in container.select("a[href]")):
+        applies = any(APPLY_LABEL.search(plain(a.get_text(" ", strip=True))) for a in container.select("a[href]"))
+        if not (CLOSED_APPLICATION.search(plain(description)) or native_application or (stamp and applies)):
             return None
     return JobPosting(source="web", title=title, url=url, description=description, form_url=form,
+                      application_url=linked_application(url, container) or native_application,
                       published_at=stamp, precision=precision if stamp else "first_seen")
 
 
@@ -98,20 +157,32 @@ class WebSearch(BaseCollector):
     def __init__(self, name, ctx):
         super().__init__(name, ctx)
         self.seen = set()
+        self.use_brave = True
         self.use_bing = False
         self.form_discards = {}
+        self.closed_forms: set[str] = set()
         self.index_results = self.pages_read = 0
 
     def queries(self):
         return self.ctx.settings.web_queries
 
     async def results(self, query):
-        if key := os.getenv("BRAVE_SEARCH_API_KEY", "").strip():
-            response = await self.get("https://api.search.brave.com/res/v1/web/search", follow_redirects=False,
-                                      headers={"X-Subscription-Token": key},
-                                      params={"q": query, "country": "BR", "count": 20})
-            return [(i["url"], i.get("title", "") + " " + i.get("description", ""))
-                    for i in response.json().get("web", {}).get("results", []) if i.get("url")]
+        if self.use_brave and (key := os.getenv("BRAVE_SEARCH_API_KEY", "").strip()):
+            try:
+                response = await self.get("https://api.search.brave.com/res/v1/web/search", follow_redirects=False,
+                                          headers={"X-Subscription-Token": key},
+                                          params={"q": query, "country": "BR", "count": 20})
+                data = response.json()
+                web = data.get("web", {}) if isinstance(data, dict) and "error" not in data else None
+                rows = web.get("results", []) if isinstance(web, dict) else None
+                if not isinstance(rows, list):
+                    raise RuntimeError("Resposta de busca inválida")
+                return [(i["url"], (i.get("title") or "") + " " + (i.get("description") or ""))
+                        for i in rows if isinstance(i, dict) and i.get("url")]
+            except (httpx.HTTPError, ValueError, RuntimeError) as error:
+                self.errors += 1
+                self.use_brave = False
+                log.warning("web · Brave · %s. Consultando outro índice.", safe_error(error))
         if not self.use_bing:
             try:
                 response = await self.get(
@@ -156,6 +227,7 @@ class WebSearch(BaseCollector):
 
     async def fetch(self, query: str) -> AsyncIterator[JobPosting]:
         inspected = 0
+        pages_before = self.pages_read
         results = await self.results(query)
         self.index_results += len(results)
         ranked = []
@@ -192,13 +264,19 @@ class WebSearch(BaseCollector):
                     else:
                         status = "unrelated" if inspection.status == "open" else inspection.status
                         self.form_discards[inspection.url] = status
+                        if status == "closed":
+                            self.closed_forms.update((link, inspection.url))
                 elif job := web_posting(final, soup, self.ctx):
                     yield job
             except (ValueError, OSError, httpx.HTTPError) as error:
                 if form:
                     closed = isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (404, 410)
                     self.form_discards[form] = "closed" if closed else "listed"
+                    if closed:
+                        self.closed_forms.add(form)
                 self.errors += 1
                 log.warning("web · %s · %s", urlsplit(url).hostname, safe_error(error))
             if inspected >= min(self.ctx.settings.web_pages_per_query, self.ctx.settings.results_per_search):
                 break
+        if inspected and self.pages_read == pages_before:
+            raise RuntimeError("Nenhuma página do índice pôde ser lida")

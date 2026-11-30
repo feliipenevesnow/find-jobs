@@ -1,20 +1,29 @@
 import json
 from collections import Counter
-from datetime import datetime
+from datetime import date as calendar_day, datetime, time, timedelta
 from html import escape
 from pathlib import Path
 from string import Template
 from tempfile import NamedTemporaryFile
 
 from src.core.config import Settings
+from src.core.forms import BR, application_closed, application_deadline, google_form_url
 from src.core.models import FORM_VERIFICATION_AGE, STATUS_LABELS, Decision, JobPosting
 from src.filters.workplace import workplace
+from src.filters.rules import has_independent_application
 from src.storage.repository import Repository
 
 SOURCE_NAMES = {"amazon": "Amazon Careers", "ashby": "Ashby", "greenhouse": "Greenhouse", "himalayas": "Himalayas",
                 "weworkremotely": "We Work Remotely", "comunidades": "Comunidades no Telegram", "hackernews": "Hacker News",
                 "web": "Busca na web", "programathor": "ProgramaThor", "gupy": "Gupy", "github": "GitHub", "linkedin": "LinkedIn",
                 "indeed": "Indeed", "infojobs": "InfoJobs", "vagascom": "Vagas.com", "nube": "Nube"}
+
+
+def deadline_timestamp(description: str) -> int:
+    day = application_deadline(description)
+    if day is None or day == calendar_day.max:
+        return 0
+    return int(datetime.combine(day + timedelta(days=1), time.min, BR).timestamp())
 
 
 def card(row, *, in_last_hunt: bool = False) -> str:
@@ -38,16 +47,34 @@ def card(row, *, in_last_hunt: bool = False) -> str:
     facts.append("Nota do painel calculada pelas regras do perfil")
     details = "".join(f"<li>{escape(fact)}</li>" for fact in facts)
     link = escape(job.url, quote=True)
-    form = 2 if job.verified_form else int(bool(job.active_form))
+    now = datetime.now(BR)
+    ad_deadline = deadline_timestamp(job.description)
+    ad_closed = application_closed(job.description, now)
+    form_description = job.form_details.description if job.form_details else ""
+    form_deadline = min(filter(None, (ad_deadline, deadline_timestamp(form_description))), default=0)
+    form_closed = job.form_status == "closed" or ad_closed or application_closed(form_description, now)
+    form = 0 if form_closed else 2 if job.verified_form else int(bool(job.active_form))
     verified_until = int((job.form_checked_at + FORM_VERIFICATION_AGE).timestamp()) if form == 2 else 0
+    if verified_until and form_deadline:
+        verified_until = min(verified_until, form_deadline)
     form_link = ""
+    application_link = ""
+    if not ad_closed and job.application_url and job.application_url != job.url and has_independent_application(job):
+        application_link = (f'<a class="form-link" data-portal-link href="{escape(job.application_url, quote=True)}" target="_blank" '
+                            'rel="noopener noreferrer">Candidatar no portal ↗</a>')
     form_note = ""
     open_class, open_label = "open", "Abrir anúncio ↗"
+    direct_form = bool(google_form_url(job.url))
+    headline = escape(job.title)
+    form_attr = " data-form-link" if direct_form else ""
+    open_link = ""
+    if not direct_form or form:
+        headline = f'<a href="{link}"{form_attr} target="_blank" rel="noopener noreferrer">{headline}</a>'
     if form:
-        if job.form_url == job.url:
+        if direct_form:
             open_class, open_label = "open form-link", "Abrir Google Forms ↗"
         else:
-            form_link = (f'<a class="form-link" href="{escape(job.form_url, quote=True)}" target="_blank" '
+            form_link = (f'<a class="form-link" data-form-link href="{escape(job.form_url, quote=True)}" target="_blank" '
                          'rel="noopener noreferrer">Abrir Google Forms ↗</a>')
         label = "aberto na consulta" if job.form_status == "open" else "indicado no anúncio"
         if job.form_status == "open" and job.form_checked_at:
@@ -57,6 +84,11 @@ def card(row, *, in_last_hunt: bool = False) -> str:
         form_note = f'<p class="form-note">Google Forms · {label}</p>'
         if job.form_status == "open" and job.form_details and job.form_details.title and job.form_details.title != job.title:
             form_note += f'<p class="meta">No formulário · {escape(job.form_details.title)}</p>'
+    elif form_closed and (job.form_url or direct_form):
+        form_note = '<p class="form-note">Google Forms · inscrições encerradas</p>'
+    if not direct_form or form:
+        open_link = (f'<a class="{open_class}" href="{link}"{form_attr} target="_blank" '
+                     f'rel="noopener noreferrer">{open_label}</a>')
     if job.precision == "first_seen":
         timing = " · Publicação sem data informada"
     elif job.precision == "updated" and job.updated_at:
@@ -68,9 +100,9 @@ def card(row, *, in_last_hunt: bool = False) -> str:
     status = row["status"] if row["status"] in STATUS_LABELS else "nova"
     status_label = STATUS_LABELS[status]
     steps = "".join(f'<span title="{label}"></span>' for label in STATUS_LABELS.values())
-    return f"""<article class="job" data-status="{status}" data-time="{int(date.timestamp())}" data-score="{decision.score}" data-form="{form}" data-form-until="{verified_until}" data-last-hunt="{int(in_last_hunt)}">
+    return f"""<article class="job" data-url="{link}" data-status="{status}" data-time="{int(date.timestamp())}" data-score="{decision.score}" data-form="{form}" data-form-until="{verified_until}" data-form-deadline="{form_deadline}" data-application-deadline="{ad_deadline}" data-last-hunt="{int(in_last_hunt)}">
       <div class="job-top"><p class="company">{company}</p><span class="score" aria-label="Aderência {score} de 10">{score}<small>/10</small></span></div>
-      <h2><a href="{link}" target="_blank" rel="noopener noreferrer">{escape(job.title)}</a></h2>
+      <h2>{headline}</h2>
       <p class="meta">{escape(location)} · {escape(SOURCE_NAMES.get(job.source, job.source))}
       <span class="status-label">{status_label}</span></p>
       <div class="status-track" role="img" aria-label="Etapa: {status_label}">{steps}</div>
@@ -79,7 +111,8 @@ def card(row, *, in_last_hunt: bool = False) -> str:
       <p class="found">Encontrada em {date:%d/%m/%Y às %H:%M}{timing}</p>
       <div class="actions"><details><summary>Ver avaliação</summary><ul>{details}</ul></details>
       {form_link}
-      <a class="{open_class}" href="{link}" target="_blank" rel="noopener noreferrer">{open_label}</a></div>
+      {application_link}
+      {open_link}</div>
     </article>"""
 
 

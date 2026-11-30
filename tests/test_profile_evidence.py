@@ -41,7 +41,7 @@ def test_evidence_bonus_deduplicates_and_respects_scope(settings, job, now):
     unrelated = entry("Ensino", "Ministrei um curso de bancos.", "SQL")
     job = job.model_copy(update={"description": "Programação com ESP32"})
     result = evaluate(job, settings, now-timedelta(hours=2), now, records=[course, project, unrelated])
-    assert result.score == 7 and result.evidence == [project]
+    assert result.score == 3 and result.evidence == [project]
     assert extra_credit(result.evidence, ["ESP32"]) == 0
     assert "Projeto: Testei sensores." in message(job, result, 2)
     assert Decision.model_validate_json(result.model_dump_json()).evidence == [project]

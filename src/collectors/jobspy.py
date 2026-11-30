@@ -6,7 +6,7 @@ from pathlib import Path
 from collections.abc import AsyncIterator
 
 from src.collectors.base import BaseCollector, parse_time
-from src.core.forms import application_form, google_form_url
+from src.core.forms import application_forms, form_alias_pair, google_form_url
 from src.core.models import JobPosting
 
 
@@ -54,8 +54,9 @@ class JobSpy(BaseCollector):
                 continue
             stamp, precision = parse_time((row.get("date_posted") or "")[:10])
             description = row.get("description") or ""
-            form = google_form_url(row.get("job_url_direct") or "") or application_form(description)
-            if form_search and not form:
+            candidates = application_forms(description)
+            form = google_form_url(row.get("job_url_direct") or "") or (next(iter(candidates)) if len(candidates) == 1 else None)
+            if form_search and not (form or form_alias_pair(candidates)):
                 continue
             if not form_search:
                 precision = "native"

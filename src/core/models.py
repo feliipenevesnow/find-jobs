@@ -65,6 +65,7 @@ class FormDetails(BaseModel):
 class JobPosting(JobDetails):
     company: str = ""
     url: str
+    application_url: str | None = None
     published_at: AwareDatetime | None = None
     updated_at: AwareDatetime | None = None
     form_url: str | None = None
@@ -85,6 +86,11 @@ class JobPosting(JobDetails):
     @classmethod
     def clean_url(cls, value: str) -> str:
         return canonical_url(value)
+
+    @field_validator("application_url")
+    @classmethod
+    def clean_application_url(cls, value: str | None) -> str | None:
+        return canonical_url(value) if value else None
 
     @field_validator("form_url", "form_listed_url")
     @classmethod

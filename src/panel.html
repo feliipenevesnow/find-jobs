@@ -96,15 +96,40 @@ const formFilter = document.querySelector('#form-filter');
 const fold = value => value.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('pt-BR');
 const texts = new Map(cards.map(card => [card, fold(card.textContent)]));
 function expireFormBadges() {
+  const now = Date.now();
   let changed = false;
+  let next = Infinity;
   for (const card of cards) {
-    if (card.dataset.form === '2' && Number(card.dataset.formUntil) * 1000 <= Date.now()) {
+    const adDeadline = Number(card.dataset.applicationDeadline) * 1000;
+    const portal = card.querySelector('[data-portal-link]');
+    if (portal && adDeadline) {
+      if (adDeadline <= now) portal.remove();
+      else next = Math.min(next, adDeadline);
+    }
+    if (card.dataset.form === '0') continue;
+    const formDeadline = Number(card.dataset.formDeadline) * 1000;
+    const verifiedUntil = Number(card.dataset.formUntil) * 1000;
+    if (formDeadline && formDeadline <= now) {
+      card.dataset.form = '0';
+      card.querySelector('.form-note').textContent = 'Google Forms · inscrições encerradas';
+      for (const link of card.querySelectorAll('[data-form-link]')) {
+        if (link.closest('h2')) link.replaceWith(link.textContent);
+        else link.remove();
+      }
+      texts.set(card, fold(card.textContent));
+      changed = true;
+      continue;
+    }
+    if (formDeadline) next = Math.min(next, formDeadline);
+    if (card.dataset.form === '2' && verifiedUntil <= now) {
       card.dataset.form = '1';
       card.querySelector('.form-note').append(' · precisa ser reconfirmado');
       changed = true;
+    } else if (card.dataset.form === '2') {
+      next = Math.min(next, verifiedUntil);
     }
   }
-  return changed;
+  return { changed, next };
 }
 function update() {
   expireFormBadges();
@@ -133,9 +158,19 @@ period.addEventListener('change',update);
 formFilter.addEventListener('change',update);
 sort.addEventListener('change',update);
 update();
-setInterval(() => {
-  if (expireFormBadges()) formFilter.dispatchEvent(new Event('change'));
-}, 60000);
+let expiryTimer;
+function refreshAtNextDeadline() {
+  clearTimeout(expiryTimer);
+  const { changed, next } = expireFormBadges();
+  if (changed) formFilter.dispatchEvent(new Event('change'));
+  if (Number.isFinite(next)) {
+    expiryTimer = setTimeout(refreshAtNextDeadline, Math.min(2147483647, Math.max(0, next - Date.now())));
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshAtNextDeadline();
+});
+refreshAtNextDeadline();
 </script>
 </body>
 </html>

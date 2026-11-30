@@ -69,7 +69,7 @@ Edite `config.yaml` para ajustar a busca ao seu perfil.
 | `search_terms` | Buscas enviadas a cada portal. Termos mais específicos reduzem a quantidade de anúncios irrelevantes. |
 | `roles`, `positive`, `blocked` | Cargos de interesse, indicadores de nível de entrada e termos que desclassificam a vaga. |
 | `excluded_areas` | Expressões de outras áreas que podem aparecer na mesma busca, como “programação de TV”. |
-| `stack`, `min_score` | Tecnologias e nota mínima. A nota local começa em 6,5, soma 0,7 por tecnologia e considera evidências adicionais, até 10 no total. Essa nota controla a seleção mesmo com IA habilitada. |
+| `stack`, `min_score` | Tecnologias e nota mínima. A nota local começa em 2,5. Requisitos pesam mais que menções e diferenciais. Tecnologias explicitamente negadas ficam fora da pontuação. Essa nota controla a seleção mesmo com IA habilitada. |
 | `remote`, `cities` | Com `remote: true`, as regras exigem evidência de remoto integral e verificam restrições geográficas declaradas. Presença obrigatória prevalece sobre um selo remoto. `cities` é usado quando `remote: false`. |
 | `infojobs_cities` | Slugs de busca do InfoJobs. São Paulo é o exemplo inicial. |
 | `hours`, `results_per_search`, `forms_lookback_days` | A busca manual padrão cobre 36 horas, com até 30 resultados por consulta. A janela ampliada para Forms se aplica à rotina padrão e aos alarmes. |
@@ -89,7 +89,7 @@ Cada evidência selecionada que acrescenta termos aos já pontuados pode contrib
 
 Para avaliar um anúncio já encontrado, salve o título na primeira linha de um TXT e a descrição nas seguintes. Execute `main.py --avaliar-arquivo caminho/para/vaga.txt` com o Python do projeto. Esse comando trabalha localmente, mostra inclusive o motivo de um bloqueio e dispensa data de publicação. O histórico de coletas permanece reservado às consultas aos portais.
 
-O painel mostra as evidências selecionadas no currículo. Quando a análise remota está habilitada, ela recebe um recorte do perfil e as evidências relevantes.
+O painel mostra as evidências selecionadas no currículo. A análise remota recebe o tipo de evidência e as tecnologias relevantes detectadas no perfil. Os fatos em texto livre e as fontes ficam no computador.
 
 ## Aderência por IA
 
@@ -100,7 +100,7 @@ O Gemini configurado faz uma segunda leitura das finalistas. Ele indica dúvidas
 3. Revise `curriculo.local.md` antes da primeira análise remota. Use uma versão com competências e experiências descritas sem identificar pessoas ou clientes. O serviço gratuito do Google pode usar o conteúdo enviado para melhorar os produtos. [Termos do Gemini](https://ai.google.dev/gemini-api/terms)
 4. Rode `.\.venv\Scripts\python.exe main.py --hours 24` para coletar e analisar as vagas. Consulte o consumo local a qualquer momento com `.\.venv\Scripts\python.exe main.py --uso-ia`.
 
-O caçador termina a coleta, aplica as regras e elimina duplicatas antes de selecionar finalistas. Primeiro vêm os formulários, com preferência por inscrições verificadas, depois a aderência local. Descrições muito curtas ou sem requisitos e competências aproveitáveis ficam só com as regras. Uma chamada leva até 2.600 caracteres da descrição, 1.050 do perfil e três evidências. Os prompts tratam anúncios como dados externos e pedem que o modelo sinalize incertezas. A análise é reutilizada quando o modelo e o conteúdo da requisição coincidem. A prévia com `--dry-run` usa o cache e dispensa novas chamadas.
+O caçador termina a coleta, aplica as regras e elimina duplicatas antes de selecionar finalistas. Primeiro vêm os formulários, com preferência por inscrições verificadas, depois a aderência local. Descrições muito curtas ou sem requisitos e competências aproveitáveis ficam só com as regras. Uma chamada leva até 2.600 caracteres da descrição e três evidências. Provedores remotos recebem as competências do perfil detectadas na vaga. O Ollama pode receber até 1.050 caracteres do perfil. Os prompts tratam anúncios como dados externos e pedem que o modelo sinalize incertezas. A análise é reutilizada quando o modelo e o conteúdo da requisição coincidem. A prévia com `--dry-run` usa o cache e dispensa novas chamadas.
 
 O orçamento configurado é de **3 novos pareceres por rodada, 6 chamadas e 24.000 tokens em 24 horas**, com **12.000 tokens por minuto**. As rodadas que usam o mesmo banco compartilham os limites. O programa reserva uma estimativa antes da chamada e atualiza o total quando recebe o consumo do provedor. Ao atingir um limite, a busca pública e a triagem local prosseguem. O comando `--uso-ia` mostra o consumo registrado neste computador.
 

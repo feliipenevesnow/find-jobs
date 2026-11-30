@@ -1,4 +1,5 @@
 """Inspeciona o que o Google Forms publica para quem abre o link de resposta."""
+import asyncio
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -10,7 +11,7 @@ from bs4 import BeautifulSoup
 from src.collectors.base import meta
 from src.collectors.community import announcement_title
 from src.collectors.public_page import public_page
-from src.core.forms import AUXILIARY_FORM, application_closed, google_form_url
+from src.core.forms import AUXILIARY_FORM, application_closed, application_forms, form_alias_pair, google_form_url
 from src.core.models import FormDetails, FormStatus, JobPosting, plain
 from src.filters.rules import contains_any
 
@@ -95,9 +96,10 @@ def inspect_response(link: str, final: str, soup: BeautifulSoup, roles: list[str
                      now: datetime | None = None) -> FormInspection:
     dest = urlsplit(final)
     if dest.hostname == "docs.google.com":
-        if dest.path.rstrip("/").endswith("/closedform"):
-            inspection = inspect_page(link, soup, roles, now)
-            return inspection if inspection.status == "auxiliary" else FormInspection(link, "closed")
+        if (path := dest.path.rstrip("/")).endswith("/closedform"):
+            canonical = google_form_url(f"https://docs.google.com{path.removesuffix('/closedform')}/viewform") or link
+            inspection = inspect_page(canonical, soup, roles, now)
+            return inspection if inspection.status == "auxiliary" else FormInspection(canonical, "closed")
         if canonical := google_form_url(final):
             return inspect_page(canonical, soup, roles, now)
     return FormInspection(link, "listed")
@@ -116,3 +118,16 @@ async def read_form(client: httpx.AsyncClient, url: str, roles: list[str]) -> Fo
     except (ValueError, OSError, httpx.HTTPError):
         pass
     return FormInspection(link, "listed")
+
+
+async def resolve_application_form(text: str, ctx, checks) -> tuple[str | None, str | None]:
+    pair = form_alias_pair(application_forms(text))
+    if not pair:
+        return None, None
+    canonical, short = pair
+    if short not in checks:
+        checks[short] = asyncio.create_task(read_form(ctx.client, short, ctx.settings.roles))
+    if (await checks[short]).url != canonical:
+        return None, None
+    checks.setdefault(canonical, checks[short])
+    return canonical, short

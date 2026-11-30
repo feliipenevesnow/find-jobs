@@ -101,10 +101,10 @@ def application_closed(text: str, now: datetime | None = None) -> bool:
     return bool(deadline and deadline < (now or datetime.now(BR)).astimezone(BR).date())
 
 
-def application_form(text: str) -> str | None:
+def application_forms(text: str) -> set[str]:
     lowered = text.lower()
     if "forms.gle" not in lowered and "docs.google.com" not in lowered:
-        return None
+        return set()
     candidates = set()
     standalone = set()
     for match in LINK.finditer(text):
@@ -129,4 +129,19 @@ def application_form(text: str) -> str | None:
             standalone.add(url)
     if not candidates and re.search(r"\b(vaga|oportunidade|hiring|contratando|requisitos|requirements)\b", plain(text)):
         candidates = standalone
-    return candidates.pop() if len(candidates) == 1 else None
+    return candidates
+
+
+def application_form(text: str) -> str | None:
+    candidates = application_forms(text)
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def form_alias_pair(links: set[str]) -> tuple[str, str] | None:
+    """Isola uma combinação que pode ser confirmada por um redirecionamento."""
+    if len(links) != 2:
+        return None
+    canonical, short = sorted(links)
+    if canonical.startswith("https://docs.google.com/forms/") and short.startswith("https://forms.gle/"):
+        return canonical, short
+    return None

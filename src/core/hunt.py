@@ -13,7 +13,7 @@ from src.collectors.base import Context
 from src.collectors.careers import Amazon, Ashby, Greenhouse, Himalayas, ProgramaThor, WeWorkRemotely
 from src.collectors.community import Communities
 from src.collectors.github import Github
-from src.collectors.google_forms import different_form_role, read_form
+from src.collectors.google_forms import different_form_role, read_form, resolve_application_form
 from src.collectors.gupy import Gupy
 from src.collectors.hackernews import HackerNews
 from src.collectors.jobspy import JobSpy
@@ -145,6 +145,8 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
                 observed = datetime.now(timezone.utc)
                 if not job.form_url and job.source != "himalayas":
                     job.form_url = application_form(job.description)
+                    if not job.form_url:
+                        job.form_url, job.form_listed_url = await resolve_application_form(job.description, ctx, form_checks)
                 if job.form_url and job.precision == "unknown" and not job.published_at:
                     job.precision = "first_seen"
                 first_seen = observed
@@ -158,7 +160,7 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
                 decision = evaluate(job, settings, ctx.cutoff, observed, ctx.last_nube, records,
                                     first_seen=first_seen, form_cutoff=ctx.form_cutoff)
                 job_id = repo.record(job, decision, observed, keep_approved=decision.reason in TIME_FILTERS)
-                if decision.eligible and google_form_url(job.url):
+                if decision.eligible:
                     saved = repo.db.execute("SELECT posting,decision,collected_at FROM jobs WHERE id=?", (job_id,)).fetchone()
                     original = JobPosting.model_validate_json(saved["posting"])
                     if original.url != job.url:
@@ -190,10 +192,23 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
                     "queries_failed": collector.failed_queries, "errors": collector.errors}
             if isinstance(collector, WebSearch):
                 stat.update(index_results=collector.index_results, pages_read=collector.pages_read)
-            return stat
+            return stat, accepted, forms
 
-        stats = await asyncio.gather(*(ingest(c) for c in sources))
+        outcomes = await asyncio.gather(*(ingest(c) for c in sources))
         await refresh_saved_forms(ctx, repo, form_checks, records)
+        closed_forms = {link for collector in sources for link in getattr(collector, "closed_forms", ())}
+        for link, check in form_checks.items():
+            inspection = await check
+            if inspection.status == "closed":
+                closed_forms.update((link, inspection.url))
+        affected = repo.confirm_form_closures(closed_forms, settings, datetime.now(timezone.utc), records)
+        stats = []
+        for stat, accepted, forms in outcomes:
+            rejected = {job_id for job_id in accepted if affected.get(job_id) is False}
+            stat["approved"] -= len(rejected)
+            stat["forms"] -= len(forms.intersection(affected))
+            candidate_ids.difference_update(rejected)
+            stats.append(stat)
         if provider != "none" and resume:
             candidates = []
             for job_id in candidate_ids:
@@ -217,7 +232,7 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
         if not dry:
             repo.finish_hunt(hours, sum(s["read"] for s in stats), successful, len(sources),
                              sum(source.errors for source in sources), stats, result_ids=result_ids)
-        rows = repo.pending(ctx.cutoff, result_ids=result_ids)
+        rows = repo.pending(ctx.cutoff, result_ids=result_ids, form_cutoff=ctx.form_cutoff)
         total = 0
         for row in rows:
             job = JobPosting.model_validate_json(row["posting"])

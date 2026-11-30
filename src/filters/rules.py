@@ -1,5 +1,6 @@
 import re
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 from src.core.config import Settings
 from src.core.forms import application_closed, google_form_url
@@ -23,11 +24,29 @@ EXPERIENCE = re.compile(
     rf"|\b{YEARS}{UNIT}\s+(?:com|em|usando|with|using)\s+\w+"
     rf"|\b{YEARS}{UNIT}\s+de\s+(?:desenvolvimento|programacao|trabalho)\b"
 )
-OPTIONAL = re.compile(r"\b(desejavel|diferencial|opcional|preferred|nice.to.have|nao exigimos|nao (?:e )?(?:necessari[oa]|obrigatori[oa]))\b")
+OPTIONAL = re.compile(r"\b(desejavel|diferencia(?:l|is)|opciona(?:l|is)|preferred|nice.to.have|bonus points)\b")
+NOT_REQUIRED = re.compile(r"\b(?:nao (?:exigimos|e (?:necessari[oa]|obrigatori[oa]))|not required|no (?:minimum|prior experience))\b")
+REQUIRED = re.compile(r"\b(?:obrigatori\w*|requisitos?|exigimos|minim[oa]|minimum|mandatory|required|must have|at least)\b")
+EXPLICIT_REQUIREMENT = re.compile(r"\b(?:obrigatori\w*|exigimos|mandatory|required|must have)\b")
+CLAUSE_BOUNDARY = re.compile(
+    r"(?:,\s*|\s+)\b(?:mas|porem|contudo|entretanto|but|however)\b[,]?\s+"
+    r"|,\s+(?=[\w+#./-]+\s+(?:e |is )?(?:desejavel|opcional|preferred|obrigatori\w*|required)\b)"
+)
+RANGE_SEPARATOR = r"(?:a|ate|to|[-–—])"
+EMPLOYER_TENURE = re.compile(r"\b(?:somos|atuamos|operamos|fundad[ao]|desde|(?:empresa|companhia|startup|equipe) (?:atua|opera|existe)|we (?:operate|have been))\b")
+NEGATED_SKILLS = re.compile(
+    r"\b(?:nao (?:usamos|utilizamos|trabalhamos com|exigimos)|sem uso de|do not (?:use|require)|"
+    r"don.t (?:use|require)|no (?:use of|experience (?:with|in)))\b[^.!?;\n]*"
+)
+EXCLUSIVE_FORM = re.compile(
+    r"\b(?:(?:unicamente|exclusivamente|somente|apenas|only)\s+(?:por meio d[eo]|atraves d[eo]|pel[oa]|via|no|neste|through|via the|via this)\s+"
+    r"(?:google\s+)?form(?:ulario)?\b|(?:sole|only) (?:application (?:channel|method)|way to apply)\b)"
+)
 
 DISCOVERY_WINDOW = "Inventário inicial ou intervalo de descoberta fora da janela"
 OLD_DAY = "O dia informado pelo portal é anterior à janela"
 OUTSIDE_WINDOW = "Publicação fora da janela ou sem data verificável"
+APPLICATION_CLOSED = "Candidaturas encerradas no anúncio"
 TIME_FILTERS = {DISCOVERY_WINDOW, OLD_DAY, OUTSIDE_WINDOW}
 ENTRY_DESCRIPTION = re.compile(
     r"\b(?:sem experiencia (?:previa|profissional)|nao (?:e necessario ter|exigimos) experiencia|"
@@ -61,38 +80,55 @@ def location_rejection(job: JobDetails, settings: Settings) -> str | None:
 
 
 def application_rejection(job: JobPosting, now: datetime | None = None) -> str | None:
-    if job.form_url and application_closed(job.description, now):
-        return "Candidaturas encerradas no anúncio"
-    direct_boards = {"gupy", "amazon", "greenhouse", "ashby", "linkedin", "indeed", "vagascom", "infojobs"}
-    if job.source not in direct_boards or google_form_url(job.url):
+    if application_closed(job.description, now):
+        return APPLICATION_CLOSED
+    if job.form_status in ("closed", "unrelated") and not has_independent_application(job):
         if job.form_status == "closed":
             return "O formulário encerrou as inscrições"
         if job.form_status == "unrelated":
             return "O formulário não é uma candidatura para esta vaga"
-    if job.precision == "first_seen" and job.form_status != "open":
+    if job.precision == "first_seen" and job.form_status != "open" and not has_independent_application(job):
         return "Formulário sem confirmação de inscrições abertas"
     return None
 
 
+def has_independent_application(job: JobPosting) -> bool:
+    if google_form_url(job.url) or EXCLUSIVE_FORM.search(plain(job.description)):
+        return False
+    if job.application_url and not google_form_url(job.application_url):
+        return True
+    url = urlsplit(job.url)
+    host, path = url.hostname or "", url.path
+    return bool(
+        (host.endswith(".gupy.io") and path.startswith(("/jobs/", "/job/")))
+        or (host in {"boards.greenhouse.io", "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io"}
+            and re.search(r"/jobs/\d+", path))
+        or (host == "jobs.ashbyhq.com" and len(path.strip("/").split("/")) >= 2)
+        or (host in {"amazon.jobs", "www.amazon.jobs"} and "/jobs/" in path)
+    )
+
+
 def requires_experience(description: str) -> bool:
     optional_section = False
-    for part in re.split(r"[.!?;\n•]+", plain(description)):
+    for part in re.split(r"[.!?;\n•]+", CLAUSE_BOUNDARY.sub("; ", plain(description))):
         section = part.strip(" #*-:\t")
         if re.match(r"^(diferenciais|desejaveis|nice.to.have|preferred qualifications|bonus points)\b", section):
             optional_section = True
         if re.match(r"^(requisitos|obrigatorios|minimum qualifications|basic qualifications|required|requirements)\b", section):
             optional_section = False
-        if optional_section and not re.search(r"\b(?:obrigatori[oa]|mandatory|required)\b", part):
+        required = bool(EXPLICIT_REQUIREMENT.search(part))
+        if NOT_REQUIRED.search(part) or (not required and (optional_section or OPTIONAL.search(part))):
             continue
         for match in EXPERIENCE.finditer(part):
             # Limites superiores de faixas (1 a 3 anos) não são o mínimo exigido.
             prefix = part[max(0, match.start()-25):match.start()]
-            if re.search(r"(?:\b[012]\s*(?:a|ate|to|-)|\bate)\s*$", prefix) or re.search(
-                rf"\b[012]\s*(?:a|ate|to|-)\s*{YEARS}{UNIT}", match.group()
+            if EMPLOYER_TENURE.search(part[:match.start()]) and not required:
+                continue
+            if re.search(rf"(?:\b[012]\s*{RANGE_SEPARATOR}|\bate|\bup to)\s*$", prefix) or re.search(
+                rf"\b[012]\s*{RANGE_SEPARATOR}\s*{YEARS}{UNIT}", match.group()
             ):
                 continue
-            if not OPTIONAL.search(part):
-                return True
+            return True
     return False
 
 
@@ -121,6 +157,8 @@ def publication_rejection(job: JobPosting, cutoff: datetime, now: datetime, prev
 def evaluate(job: JobPosting, settings: Settings, cutoff: datetime, now: datetime,
              previous_nube: datetime | None = None, records: list[Evidence] | None = None,
              *, first_seen: datetime | None = None, form_cutoff: datetime | None = None) -> Decision:
+    if application_closed(job.description, now):
+        return Decision(eligible=False, reason=APPLICATION_CLOSED)
     if not job.form_url or job.form_status != "open":
         form_cutoff = None
     elif form_cutoff is None:
@@ -148,7 +186,7 @@ def evaluate_application(job: JobPosting, settings: Settings, records: list[Evid
 def evaluate_fit(job: JobDetails, settings: Settings, records: list[Evidence] | None = None) -> Decision:
     if isinstance(job, JobPosting):
         job = job.profile_details
-    text = job.title + " " + job.description
+    text = NEGATED_SKILLS.sub("", CLAUSE_BOUNDARY.sub("; ", plain(job.title + "\n" + job.description)))
     evidence = relevant_evidence(text, records or [])
 
     def reject(reason: str) -> Decision:
@@ -180,6 +218,20 @@ def evaluate_fit(job: JobDetails, settings: Settings, records: list[Evidence] | 
         return reject("Exige três ou mais anos de experiência")
     if reason := location_rejection(job, settings):
         return reject(reason)
-    skills = [s for s in settings.stack if has_term(text, s)]
-    score = min(10, 6.5 + 0.7 * len(skills) + extra_credit(evidence, skills))
+    contributions = {}
+    section_weight = 0.75
+    for part in re.split(r"[\n;•]+|(?<=[.!?])\s+", text):
+        line = part.strip(" #*-:\t")
+        if re.match(r"^(?:requisitos|qualificacoes|requirements|minimum qualifications)\b", line):
+            section_weight = 1.3
+        elif OPTIONAL.match(line):
+            section_weight = 0.45
+        elif re.match(r"^(?:sobre|responsabilidades|beneficios|about|responsibilities|benefits)\b", line):
+            section_weight = 0.75
+        weight = 1.3 if REQUIRED.search(line) else 0.45 if OPTIONAL.search(line) else section_weight
+        for skill in settings.stack:
+            if has_term(line, skill):
+                contributions[skill] = max(weight, contributions.get(skill, 0))
+    skills = [skill for skill in dict.fromkeys(settings.stack) if skill in contributions]
+    score = min(10, 2.5 + sum(contributions.values()) + extra_credit(evidence, skills))
     return Decision(eligible=True, reason="Aprovada pelas regras", score=round(score, 1), skills=skills, evidence=evidence)

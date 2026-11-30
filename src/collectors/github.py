@@ -3,7 +3,7 @@ import re
 from collections.abc import AsyncIterator
 
 from src.collectors.base import BaseCollector, parse_time
-from src.core.forms import application_form
+from src.core.forms import application_forms, form_alias_pair
 from src.core.models import JobPosting, plain
 
 
@@ -37,8 +37,9 @@ class Github(BaseCollector):
                 title = row["title"]
                 labels = " ".join(i["name"] for i in row.get("labels", []) if isinstance(i, dict))
                 body = row.get("body") or ""
-                form = application_form(body)
-                if (form_search or (stamp and stamp < self.ctx.cutoff)) and not form:
+                candidates = application_forms(body)
+                form = next(iter(candidates)) if len(candidates) == 1 else None
+                if (form_search or (stamp and stamp < self.ctx.cutoff)) and not (form or form_alias_pair(candidates)):
                     continue
                 place = re.match(r"^\[([^\]]+)\]", title)
                 company = re.search(r"\s(?:na|no|at|@)\s+(.+?)\s*$", title)
