@@ -1,0 +1,3 @@
+[mcp_servers.codegraph]
+command = "codegraph.cmd"
+args = ["serve", "--mcp"]
