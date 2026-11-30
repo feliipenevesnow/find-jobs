@@ -29,7 +29,10 @@ class HackerNews(BaseCollector):
                         if str(row.get("parent_id")) != story_id or not row.get("comment_text"):
                             continue
                         description = content(row["comment_text"].replace("<p>", "\n<p>"))
-                        header = description.splitlines()[0]
+                        lines = description.splitlines()
+                        if not lines:
+                            continue
+                        header = lines[0]
                         fields = [part.strip() for part in header.split("|")]
                         title = next((field for field in fields[1:] if contains_any(field, self.ctx.settings.roles)), "")
                         if not title and len(header) <= 200 and contains_any(header, self.ctx.settings.roles):
