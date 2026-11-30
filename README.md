@@ -118,10 +118,16 @@ Use `--skip-ai` para aplicar apenas as regras nessa rodada.
 ```powershell
 .\.venv\Scripts\python.exe main.py --list
 .\.venv\Scripts\python.exe main.py --status 42 candidatado
-.\.venv\Scripts\python.exe main.py --status 42 entrevista
+.\.venv\Scripts\python.exe main.py --status 42 entrevista --entrevista-em 2026-12-02
+.\.venv\Scripts\python.exe main.py --status 42 case --case-em 2026-12-05
+.\.venv\Scripts\python.exe main.py --status 42 segunda_entrevista --segunda-entrevista-em 2026-12-10
+.\.venv\Scripts\python.exe main.py --status 42 reprovada --etapa-reprovacao case --motivo-reprovacao "Feedback técnico"
+.\.venv\Scripts\python.exe main.py --status 42 contratado
 ```
 
-Substitua `42` pelo ID exibido. Os estados disponíveis são `nova`, `candidatado`, `entrevista` e `descartada`. A lista do terminal traz as últimas 50 oportunidades aprovadas. O painel permite consultar todo o histórico e mostra o estado de cada candidatura.
+Substitua `42` pelo ID exibido. Os estados disponíveis são `nova`, `candidatado`, `entrevista`, `case`, `segunda_entrevista`, `contratado`, `reprovada` e `descartada`. As etapas aceitas em `--etapa-reprovacao` são `candidatado`, `entrevista`, `case` e `segunda_entrevista`. A lista do terminal traz as últimas 50 oportunidades acompanhadas ou aprovadas.
+
+No painel (`data/painel.html` ou servidor local), cada vaga exibe os botões dropdown **Ver avaliação** e **Ler descrição** lado a lado com o texto completo coletado do anúncio, além do acompanhamento do processo seletivo (datas das etapas, reprovação com etapa e motivo, e status final). Vagas marcadas como `descartada` permanecem na listagem principal, sempre posicionadas ao final, com paginação de 20 vagas por padrão (ajustável para `20`, `50`, `100` ou **Mostrar tudo**).
 
 O SQLite reúne anúncios repetidos por URL e cruza publicações compatíveis de outras fontes. O histórico preserva os estados de candidatura. Ao aplicar o novo perfil, as aprovações antigas passam novamente pelas regras locais, inclusive vagas que a IA havia reprovado. Use `main.py --painel` para reconstruir a página a partir do banco.
 

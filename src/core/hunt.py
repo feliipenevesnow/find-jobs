@@ -21,7 +21,7 @@ from src.collectors.portals import HtmlBoard, Nube, fetch_full_description
 from src.collectors.web import WebSearch
 from src.core.config import Settings
 from src.core.forms import AUXILIARY_FORM, application_closed, application_form, google_form_url
-from src.core.models import Decision, JobPosting, plain
+from src.core.models import Decision, JobPosting, normalized, plain
 from src.filters.ai import PRIORITY, assess
 from src.filters.profile import read_profile
 from src.filters.rules import TIME_FILTERS, evaluate, evaluate_application, publication_rejection
@@ -38,6 +38,7 @@ FORM_LABELS = {
     "unrelated": "Vaga de desenvolvimento não confirmada no formulário",
     "auxiliary": "Formulário auxiliar",
 }
+FORM_SECTION = "\n\nInformações do formulário\n"
 
 
 def print_evidence(console: Console, decision: Decision):
@@ -87,8 +88,19 @@ async def verify_form(job, ctx, checks, repo):
     if direct and form.status == "open":
         if form.job_opening and form.details:
             job.title, job.description = form.details.title, form.details.description
+            if form.full_description:
+                job.full_description = form.full_description
         else:
             job.form_status = "unrelated"
+    elif not direct:
+        if job.form_status == "open" and form.full_description:
+            base = (job.full_description or job.description).split(FORM_SECTION, 1)[0].strip()
+            key = normalized(form.full_description)
+            if key and f" {key} " not in f" {normalized(base)} ":
+                job.full_description = f"{base}{FORM_SECTION}{form.full_description}" if base else form.full_description
+        elif job.form_status == "unrelated" and FORM_SECTION in job.full_description:
+            cleaned = job.full_description.split(FORM_SECTION, 1)[0].strip()
+            job.full_description = "" if cleaned == job.description.strip() else cleaned
 
 
 async def refresh_saved_forms(ctx, repo, checks, records=None):
@@ -160,18 +172,35 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
                     job.form_checked_at = observed
                 decision = evaluate(job, settings, ctx.cutoff, observed, ctx.last_nube, records,
                                     first_seen=first_seen, form_cutoff=ctx.form_cutoff)
-                if decision.eligible and not dry and job.source in ("infojobs", "vagascom") and not job.full_description:
+                base_full, form_sep, form_extra = job.full_description.partition(FORM_SECTION)
+                has_full = bool(base_full) and (not form_sep or base_full != job.description.strip())
+                previous = None
+                if not has_full:
+                    previous = next((saved for row in repo.lookup(job)
+                                     if (saved := JobPosting.model_validate_json(row["posting"])).url == job.url
+                                     and saved.full_description), None)
+                if decision.eligible and not dry and job.source in ("infojobs", "vagascom") and not has_full:
                     if job.url not in description_pages:
-                        previous = next((saved for row in repo.lookup(job)
-                                         if (saved := JobPosting.model_validate_json(row["posting"])).url == job.url
-                                         and saved.full_description), None)
-                        if previous and previous.description == job.description:
-                            description_pages[job.url] = previous.full_description
+                        previous_full = previous.full_description.partition(FORM_SECTION)[0].strip() if previous else ""
+                        if previous and previous.description == job.description and previous_full:
+                            description_pages[job.url] = previous_full
                         else:
                             description_pages[job.url] = (
-                                await fetch_full_description(ctx.client, job) or (previous.full_description if previous else "")
+                                await fetch_full_description(ctx.client, job) or previous_full
                             )
-                    job.full_description = description_pages[job.url]
+                    fetched = description_pages[job.url]
+                    if fetched:
+                        if form_sep and form_extra and f" {normalized(form_extra)} " not in f" {normalized(fetched)} ":
+                            job.full_description = f"{fetched}{FORM_SECTION}{form_extra}"
+                        else:
+                            job.full_description = fetched
+                elif not has_full and previous:
+                    previous_full = previous.full_description.partition(FORM_SECTION)[0].strip()
+                    if previous_full:
+                        if form_sep and form_extra and f" {normalized(form_extra)} " not in f" {normalized(previous_full)} ":
+                            job.full_description = f"{previous_full}{FORM_SECTION}{form_extra}"
+                        else:
+                            job.full_description = previous_full
                 job_id = repo.record(job, decision, observed, keep_approved=decision.reason in TIME_FILTERS)
                 if decision.eligible:
                     saved = repo.db.execute("SELECT posting,decision,collected_at FROM jobs WHERE id=?", (job_id,)).fetchone()
