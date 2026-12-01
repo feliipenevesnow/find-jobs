@@ -89,6 +89,20 @@ def test_relative_hour_keeps_precision():
     assert abs(age.total_seconds() - 14400) < 2
 
 
+def test_infojobs_preserves_timestamp_deadline_and_structured_skills(settings, now, monkeypatch):
+    import json
+    monkeypatch.setattr(asyncio, "sleep", instant)
+    settings.search_terms = ["dev"]
+    item = {"@type": ["JobPosting"], "title": "Dev Jr", "url": "/vaga-de-dev__77.aspx", "datePosted": now.isoformat(),
+            "validThrough": "2026-11-25", "skills": "Python", "applicantLocationRequirements": {"name": "Brasil"}}
+    html = '<script type="application/ld+json">' + json.dumps(item) + '</script>'
+    jobs, _ = collect(HtmlBoard, "infojobs", settings, now, lambda _: httpx.Response(200, text=html))
+    job, = jobs
+    assert job.published_at == now and job.precision == "timestamp"
+    assert job.applicant_regions == ["Brasil"] and "Python" in job.description
+    assert job.expires_at.isoformat() == "2026-11-26T00:00:00-03:00"
+
+
 def test_jobspy_native_window_and_clean_url(settings, now, monkeypatch):
     import json
     settings.search_terms = ["dev"]

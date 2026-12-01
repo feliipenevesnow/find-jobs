@@ -54,6 +54,107 @@ def test_local_hunt_deduplicates_and_ignores_legacy_bot(monkeypatch, settings, j
     assert run(True)==1
 
 
+def test_detail_can_recover_or_disqualify_a_summary_before_results_are_counted(monkeypatch, settings, job, tmp_path):
+    from src.core import hunt as module
+    settings.sources = ["vagascom"]
+    settings.resume = tmp_path / "perfil.md"
+    posted = datetime.now(timezone.utc)
+    reads = []
+    class Board(BaseCollector):
+        def queries(self):
+            return ["dev"]
+
+        async def fetch(self, query):
+            for code, summary in (("1", "Desenvolvimento de serviços."), ("2", "100% remoto com Python."),
+                                  ("3", "100% remoto com Python."), ("3", "Inscrições encerradas.")):
+                yield job.model_copy(update={"source": self.name, "company": "", "is_remote": False, "location": "",
+                                             "url": "https://www.vagas.com.br/vagas/v" + code, "published_at": posted,
+                                             "description": summary})
+
+    async def detail(client, item):
+        reads.append(item.url)
+        if item.url.endswith("2"):
+            return "Obrigatório: 4 anos de experiência em Python."
+        return "Trabalho 100% remoto com Python."
+
+    monkeypatch.setattr(module, "COLLECTORS", {"vagascom": Board})
+    monkeypatch.setattr(module, "fetch_full_description", detail)
+    with closing((repo := Repository(tmp_path / "anuncios.db")).db):
+        assert asyncio.run(hunt(settings, repo, 24, False, True, Console(file=StringIO()), extend_forms=False)) == 0
+        assert len(reads) == 3
+        approved, = repo.visible_approved()
+        assert approved["url"].endswith("v1")
+        run = repo.last_hunt()
+        assert json.loads(run["result_ids"]) == [approved["id"]]
+        assert json.loads(run["source_stats"])[0]["approved"] == 1
+
+
+def test_enrich_portal_description_handles_local_city_and_undated_form(monkeypatch, settings, job, tmp_path):
+    from src.collectors.base import Context
+    from src.core import hunt as module
+
+    now = datetime.now(timezone.utc)
+    calls = []
+
+    async def fake_detail(client, item):
+        calls.append(item.url)
+        return "Descrição completa com Python e FastAPI."
+
+    monkeypatch.setattr(module, "fetch_full_description", fake_detail)
+    settings.remote = False
+    settings.cities = ["Curitiba"]
+    ctx = Context(settings, now, 24, None, set(), None)
+    with closing((repo := Repository(tmp_path / "local.db")).db):
+        local_job = job.model_copy(update={
+            "source": "vagascom", "location": "", "is_remote": False, "workplace": "onsite",
+            "url": "https://www.vagas.com.br/vagas/v10", "published_at": now, "description": "Atuação presencial.",
+        })
+        undated_form = job.model_copy(update={
+            "source": "infojobs", "location": "Curitiba", "is_remote": False, "workplace": "onsite",
+            "url": "https://www.infojobs.com.br/vaga-dev__20.aspx", "published_at": None, "precision": "unknown",
+            "description": "Candidate-se via https://forms.gle/abc123",
+        })
+        pages = {}
+        asyncio.run(module.enrich_portal_description(local_job, ctx, repo, pages, dry=False))
+        asyncio.run(module.enrich_portal_description(undated_form, ctx, repo, pages, dry=False))
+        assert calls == [local_job.url, undated_form.url]
+        assert "FastAPI" in local_job.full_description and "FastAPI" in undated_form.full_description
+
+
+def test_saved_unverified_forms_can_recover_within_selected_period(monkeypatch, settings, job, tmp_path):
+    from src.collectors.google_forms import FormInspection
+    from src.core import hunt as module
+    from src.core.models import FormDetails
+
+    class Board(BaseCollector):
+        def queries(self):
+            return ["dev"]
+
+        async def fetch(self, query):
+            for item in ():
+                yield item
+
+    async def opened(client, url, roles):
+        return FormInspection(url, "open", FormDetails(title=job.title, description="100% remoto com Python."), job_opening=True)
+
+    monkeypatch.setattr(module, "COLLECTORS", {"web": Board})
+    monkeypatch.setattr(module, "read_form", opened)
+    settings.sources = ["web"]
+    settings.resume = tmp_path / "perfil.md"
+    now = datetime.now(timezone.utc)
+    seen = now - timedelta(hours=16)
+    with closing((repo := Repository(tmp_path / "rechecagem.db")).db):
+        ids = []
+        for hours in (20, 72):
+            link = f"https://forms.gle/form{hours}"
+            item = job.model_copy(update={"company": "", "source": "web", "url": link, "form_url": link, "form_checked_at": seen,
+                                          "published_at": now - timedelta(hours=hours)})
+            ids.append(repo.record(item, Decision(eligible=False, reason="Formulário indisponível"), seen))
+        assert asyncio.run(hunt(settings, repo, 24, False, True, Console(file=StringIO()), extend_forms=False)) == 0
+        assert json.loads(repo.last_hunt()["result_ids"]) == ids[:1]
+        assert [r["id"] for r in repo.visible_approved()] == ids[:1]
+
+
 def test_remote_hunt_filters_before_ai_and_keeps_jobs_when_quota_ends(monkeypatch, settings, job, tmp_path):
     from src.core import hunt as module
 

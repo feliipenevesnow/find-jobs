@@ -10,9 +10,9 @@ from urllib.parse import urlsplit
 
 from src.core.config import AiBudget, Settings
 from src.core.forms import application_form, google_form_url
-from src.core.models import STATUS_LABELS, Analysis, CandidacyProgress, Decision, JobPosting, Status, canonical_url, normalized
+from src.core.models import FORM_SECTION, STATUS_LABELS, Analysis, CandidacyProgress, Decision, JobPosting, Status, canonical_url, normalized
 from src.filters.profile import read_profile
-from src.filters.rules import APPLICATION_CLOSED, TIME_FILTERS, evaluate, evaluate_application
+from src.filters.rules import APPLICATION_CLOSED, TIME_FILTERS, application_rejection, evaluate, evaluate_application
 from src.filters.workplace import available_from_brazil, workplace
 
 SCHEMA = """
@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS aliases (
     source TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS aliases_by_job ON aliases(job_id);
+CREATE INDEX IF NOT EXISTS jobs_by_identity ON jobs(json_extract(posting,'$.id_hash'));
 CREATE TABLE IF NOT EXISTS checkpoints (source TEXT PRIMARY KEY, completed_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS profile_state (id INTEGER PRIMARY KEY CHECK(id=1), signature TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hunts (
@@ -92,12 +93,12 @@ class Repository:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN url TEXT")
             if "progress" not in cols:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN progress TEXT NOT NULL DEFAULT '{}'")
-            missing = self.db.execute("SELECT id, posting, eligible_at, delivery FROM jobs WHERE url IS NULL").fetchall()
+            missing = self.db.execute("SELECT * FROM jobs WHERE url IS NULL ORDER BY id").fetchall()
             for row in missing:
                 dup_posting = JobPosting.model_validate_json(row["posting"])
                 url = dup_posting.url
                 owner = self.db.execute(
-                    "SELECT id, posting, eligible_at FROM jobs WHERE url=? AND id!=?",
+                    "SELECT id, posting, eligible_at, delivery FROM jobs WHERE url=? AND id!=?",
                     (url, row["id"]),
                 ).fetchone()
                 if owner:
@@ -107,11 +108,9 @@ class Repository:
                         owner_posting = owner_posting.model_copy(update={"full_description": preserved_full})
                         self.db.execute("UPDATE jobs SET posting=? WHERE id=?", (owner_posting.model_dump_json(), owner["id"]))
                     self._merge_candidacy(owner["id"], row["id"])
+                    self._merge_history(owner["id"], owner["delivery"], row)
                     if owner["eligible_at"] is None and row["eligible_at"] is not None:
-                        self.db.execute(
-                            "UPDATE jobs SET eligible_at=?, delivery=? WHERE id=?",
-                            (row["eligible_at"], row["delivery"], owner["id"]),
-                        )
+                        self.db.execute("UPDATE jobs SET decision=? WHERE id=?", (row["decision"], owner["id"]))
                     self.db.execute("UPDATE OR IGNORE aliases SET job_id=? WHERE job_id=?", (owner["id"], row["id"]))
                     self.db.execute("DELETE FROM aliases WHERE job_id=?", (row["id"],))
                     self.db.execute("DELETE FROM jobs WHERE id=?", (row["id"],))
@@ -139,7 +138,7 @@ class Repository:
         # Também restaura aprovações que versões anteriores revogaram apenas pelo parecer da IA.
         fields = {"roles", "positive", "blocked", "excluded_areas", "remote", "cities", "stack", "min_score",
                   "hours", "forms_lookback_days"}
-        policy = ["remote-forms-v4", settings.model_dump(include=fields), [e.model_dump() for e in records]]
+        policy = ["remote-forms-v5", settings.model_dump(include=fields), [e.model_dump() for e in records]]
         signature = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
         try:
             with repo.db:
@@ -155,7 +154,7 @@ class Repository:
                     job = JobPosting.model_validate_json(row["posting"])
                     old = Decision.model_validate_json(row["decision"])
                     if not job.form_url and job.source != "himalayas":
-                        job.form_url = application_form(job.description)
+                        job.form_url = application_form(job.ad_description)
                     if google_form_url(job.url) and any(
                         not google_form_url(JobPosting.model_validate_json(match["posting"]).url)
                         for match in repo.lookup(job)
@@ -251,13 +250,18 @@ class Repository:
         keys = self.aliases(job)
         placeholders = ",".join("?" for _ in keys)
         rows = self.db.execute(
-            f"""SELECT j.*, EXISTS(SELECT 1 FROM aliases WHERE job_id=j.id AND alias=?) AS exact_url
-               FROM jobs j WHERE j.url=? OR j.id IN (SELECT job_id FROM aliases WHERE alias IN ({placeholders}))
+            f"""SELECT j.*, EXISTS(SELECT 1 FROM aliases WHERE job_id=j.id AND alias=?) AS exact_url,
+                      EXISTS(SELECT 1 FROM aliases WHERE job_id=j.id AND source=? AND alias LIKE 'url:%') AS known_source
+               FROM jobs j WHERE j.url=? OR json_extract(j.posting,'$.id_hash')=?
+                  OR j.id IN (SELECT job_id FROM aliases WHERE alias IN ({placeholders}))
                ORDER BY (j.eligible_at IS NOT NULL) DESC, (j.delivery='sent') DESC,
                (j.delivery='uncertain') DESC, (j.delivery='pending') DESC, j.id""",
-            (keys[0], job.url, *keys),
+            (keys[0], job.source, job.url, job.id_hash, *keys),
         ).fetchall()
         matches = []
+        possible = []
+        ambiguous = False
+        target = urlsplit(job.url)
         for row in rows:
             if row["exact_url"] or row["url"] == job.url:
                 matches.append(row)
@@ -267,25 +271,58 @@ class Repository:
             locations_match = not other.location or not job.location or normalized(other.location) == normalized(job.location)
             same_form = set(self.form_aliases(job)).intersection(self.form_aliases(other)) and (
                 not job.company or not other.company or normalized(job.company) == normalized(other.company))
-            if locations_match and (same_form or (job.id_hash == other.id_hash and other.source != job.source)):
+            if not locations_match:
+                continue
+            same_source = row["known_source"] or other.source == job.source
+            original = urlsplit(other.url)
+            distinct_postings = (target.hostname == original.hostname and target.path != original.path and
+                                 target.hostname.endswith((".gupy.io", ".ashbyhq.com", ".greenhouse.io", "amazon.jobs")))
+            if same_form and not distinct_postings and (not same_source or google_form_url(job.url) or google_form_url(other.url)):
                 matches.append(row)
+            elif job.id_hash == other.id_hash:
+                if job.published_at and other.published_at and abs(job.published_at - other.published_at) > timedelta(days=7):
+                    continue
+                if same_source or distinct_postings:
+                    ambiguous = True
+                else:
+                    possible.append(row)
+        if not ambiguous and len(possible) == 1:
+            matches.extend(possible)
         return matches
 
     @staticmethod
     def _preserve_full_description(target: JobPosting, fallback: JobPosting) -> str:
-        fallback_text = fallback.full_description.strip()
+        fallback_full = fallback.full_description
+        if FORM_SECTION in fallback_full and (target.form_status != "open" or target.form_details != fallback.form_details):
+            fallback_full = fallback_full.partition(FORM_SECTION)[0]
+        fallback_text = fallback_full.strip()
         if not fallback_text:
             return target.full_description
         target_text = target.full_description.strip()
         if not target_text:
-            return fallback.full_description
+            return fallback_full
+        if target.detail_checked_at and (not fallback.detail_checked_at or target.detail_checked_at >= fallback.detail_checked_at):
+            return target.full_description
         same_context = (
             target.url == fallback.url
             or (bool(target.description.strip()) and target.description.strip() == fallback.description.strip())
         )
         if same_context and len(target_text) < len(fallback_text):
-            return fallback.full_description
+            return fallback_full
         return target.full_description
+
+    def _merge_history(self, job_id: int, delivery: str, duplicate: sqlite3.Row) -> str:
+        states = {"filtered": 0, "pending": 1, "uncertain": 2, "sent": 3}
+        if states.get(duplicate["delivery"], -1) > states.get(delivery, -1):
+            delivery = duplicate["delivery"]
+        self.db.execute(
+            """UPDATE jobs SET collected_at=min(collected_at,?), delivery=?,
+                   eligible_at=coalesce(min(eligible_at,?),eligible_at,?), notified_at=coalesce(notified_at,?)
+               WHERE id=?""",
+            (duplicate["collected_at"], delivery, duplicate["eligible_at"], duplicate["eligible_at"],
+             duplicate["notified_at"], job_id),
+        )
+        return delivery
 
     def _merge_candidacy(self, job_id: int, duplicate_id: int) -> None:
         current = self.db.execute("SELECT status,progress FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -364,13 +401,8 @@ class Repository:
                     self._merge_candidacy(job_id, duplicate["id"])
                     self.db.execute("UPDATE OR IGNORE aliases SET job_id=? WHERE job_id=?", (job_id, duplicate["id"]))
                     self.db.execute("DELETE FROM aliases WHERE job_id=?", (duplicate["id"],))
-                    if not was_approved and duplicate["eligible_at"] is not None:
-                        self.db.execute(
-                            "UPDATE jobs SET eligible_at=?, delivery=? WHERE id=?",
-                            (duplicate["eligible_at"], duplicate["delivery"], job_id),
-                        )
-                        was_approved = True
-                        delivery = duplicate["delivery"]
+                    delivery = self._merge_history(job_id, delivery, duplicate)
+                    was_approved = was_approved or duplicate["eligible_at"] is not None
                     self.db.execute("DELETE FROM jobs WHERE id=?", (duplicate["id"],))
                 if not had_full_description and best_dup_full:
                     previous = previous.model_copy(update={"full_description": best_dup_full})
@@ -379,6 +411,8 @@ class Repository:
                     self.db.execute("UPDATE jobs SET posting=? WHERE id=?", (previous.model_dump_json(), job_id))
                 if not keep["url"]:
                     self.db.execute("UPDATE OR IGNORE jobs SET url=? WHERE id=?", (job.url, job_id))
+                if previous.url != job.url:
+                    self.db.execute("INSERT OR IGNORE INTO aliases VALUES(?,?,?)", ("url:" + previous.url, job_id, previous.source))
                 preserved = self._preserve_full_description(job, previous)
                 if preserved != job.full_description:
                     job = job.model_copy(update={"full_description": preserved})
@@ -419,23 +453,24 @@ class Repository:
                         decision = decision.model_copy(update={"analysis": previous_decision.analysis})
                     approved_state = delivery if delivery in ("sent", "uncertain") else "pending"
                     self.db.execute(
-                        "UPDATE jobs SET posting=?, decision=?, delivery=? WHERE id=?",
-                        (job.model_dump_json(), decision.model_dump_json(), approved_state, job_id),
+                        "UPDATE jobs SET url=?, posting=?, decision=?, delivery=? WHERE id=?",
+                        (job.url, job.model_dump_json(), decision.model_dump_json(), approved_state, job_id),
                     )
                     posting_written = True
                 elif (prefer_ad or previous.url == job.url or decision.reason == APPLICATION_CLOSED) and (
                     not keep_approved or decision.reason not in TIME_FILTERS
                 ):
                     # Uma nova leitura pode mudar a modalidade, o nível ou o destino da candidatura.
-                    self.db.execute("UPDATE jobs SET posting=?, decision=? WHERE id=?",
-                                    (job.model_dump_json(), decision.model_dump_json(), job_id))
+                    self.db.execute("UPDATE jobs SET url=?, posting=?, decision=? WHERE id=?",
+                                    (job.url, job.model_dump_json(), decision.model_dump_json(), job_id))
                     posting_written = True
             elif delivery == "filtered" or (not keep_approved and decision.eligible):
                 approved_state = delivery if delivery in ("sent", "uncertain") else "pending"
                 self.db.execute(
-                    """UPDATE jobs SET posting=?, decision=?, delivery=?,
+                    """UPDATE jobs SET url=?, posting=?, decision=?, delivery=?,
                        eligible_at=CASE WHEN ? THEN COALESCE(eligible_at, ?) ELSE NULL END WHERE id=?""",
                     (
+                        job.url,
                         job.model_dump_json(),
                         decision.model_dump_json(),
                         approved_state if decision.eligible else "filtered",
@@ -481,7 +516,7 @@ class Repository:
                 yield row
                 continue
             job = JobPosting.model_validate_json(row["posting"])
-            if not Decision.model_validate_json(row["decision"]).eligible:
+            if not Decision.model_validate_json(row["decision"]).eligible or application_rejection(job):
                 continue
             if remote and (workplace(job.profile_details)[0] != "remote" or not available_from_brazil(job.profile_details)):
                 continue
@@ -537,12 +572,15 @@ class Repository:
                                params).fetchall()
 
     def forms_due(self, cutoff: datetime, checked_before: datetime, limit: int):
-        return self.db.execute("""SELECT * FROM jobs WHERE eligible_at>=? AND status!='descartada'
+        return self.db.execute("""SELECT * FROM jobs WHERE status!='descartada'
+                                  AND (eligible_at>=? OR (eligible_at IS NULL AND collected_at>=?
+                                       AND json_extract(posting,'$.form_status')='listed'
+                                       AND json_extract(posting,'$.form_checked_at') IS NOT NULL))
                                   AND json_extract(posting,'$.form_url') IS NOT NULL
                                   AND coalesce(json_extract(posting,'$.form_status'),'listed') IN ('open','listed')
-                                  AND coalesce(json_extract(posting,'$.form_checked_at'),'') < ?
-                                  ORDER BY json_extract(posting,'$.form_checked_at'), id LIMIT ?""",
-                               (cutoff.isoformat(), checked_before.isoformat(), limit)).fetchall()
+                                  AND coalesce(julianday(json_extract(posting,'$.form_checked_at')),0) < julianday(?)
+                                  ORDER BY julianday(json_extract(posting,'$.form_checked_at')), id LIMIT ?""",
+                               (cutoff.isoformat(), cutoff.isoformat(), checked_before.isoformat(), limit)).fetchall()
 
     def claim(self, job_id: int) -> bool:
         # Se o processo cair após a requisição, a próxima rodada evita um segundo envio.

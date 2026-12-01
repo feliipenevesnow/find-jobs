@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
 from src.core.config import Settings
-from src.core.forms import application_closed, google_form_url
+from src.core.forms import google_form_url
 from src.core.models import Decision, Evidence, JobDetails, JobPosting, normalized, plain
 from src.filters.profile import extra_credit, has_term, relevant_evidence
 from src.filters.workplace import available_from_brazil, workplace
@@ -13,8 +13,9 @@ def contains_any(text: str, terms: list[str]) -> bool:
     return any(has_term(text, term) for term in terms)
 
 
-YEARS = r"(?:[3-9]|\d{2,}|tres|quatro|cinco|seis|sete|oito|nove|dez)"
+YEARS = r"(?:[3-9]|\d{2,}|tres|quatro|cinco|seis|sete|oito|nove|dez|three|four|five|six|seven|eight|nine|ten)"
 UNIT = r"\s*\+?\s*(?:anos?|years?)\b"
+LONG_MONTHS = r"(?:3[6-9]|[4-9][0-9]|[0-9]{3,})\s*\+?\s*(?:meses|months?)\b"
 EXPERIENCE = re.compile(
     rf"\b{YEARS}{UNIT}\s+(?:ou mais\s+)?(?:de\s+)?(?:experiencia|atuacao|vivencia|pratica|exp\b)"
     rf"|\b{YEARS}{UNIT}(?:\s+of)?\s+(?:professional\s+|relevant\s+|work\s+)?experience"
@@ -23,6 +24,8 @@ EXPERIENCE = re.compile(
     rf"|\b{YEARS}\s*\+\s*(?:anos|years)\b"
     rf"|\b{YEARS}{UNIT}\s+(?:com|em|usando|with|using)\s+\w+"
     rf"|\b{YEARS}{UNIT}\s+de\s+(?:desenvolvimento|programacao|trabalho)\b"
+    rf"|\b{LONG_MONTHS}\s+(?:de |of )?(?:experiencia|experience)\b"
+    rf"|\b(?:experiencia|experience|minimum|at least|minimo)\s+(?:(?:minim[oa]|de|of|pelo menos)\s+)*{LONG_MONTHS}"
 )
 OPTIONAL = re.compile(r"\b(desejavel|diferencia(?:l|is)|opciona(?:l|is)|preferred|nice.to.have|bonus points)\b")
 NOT_REQUIRED = re.compile(r"\b(?:nao (?:exigimos|e (?:necessari[oa]|obrigatori[oa]))|not required|no (?:minimum|prior experience))\b")
@@ -33,6 +36,7 @@ CLAUSE_BOUNDARY = re.compile(
     r"|,\s+(?=[\w+#./-]+\s+(?:e |is )?(?:desejavel|opcional|preferred|obrigatori\w*|required)\b)"
 )
 RANGE_SEPARATOR = r"(?:a|ate|to|[-–—])"
+LOW_YEARS = r"(?:[012]|zero|one|two|um|uma|dois|duas)"
 EMPLOYER_TENURE = re.compile(r"\b(?:somos|atuamos|operamos|fundad[ao]|desde|(?:empresa|companhia|startup|equipe) (?:atua|opera|existe)|we (?:operate|have been))\b")
 NEGATED_SKILLS = re.compile(
     r"\b(?:nao (?:usamos|utilizamos|trabalhamos com|exigimos)|sem uso de|do not (?:use|require)|"
@@ -80,20 +84,20 @@ def location_rejection(job: JobDetails, settings: Settings) -> str | None:
 
 
 def application_rejection(job: JobPosting, now: datetime | None = None) -> str | None:
-    if application_closed(job.description, now):
+    if job.ad_closed(now):
         return APPLICATION_CLOSED
-    if job.form_status in ("closed", "unrelated") and not has_independent_application(job):
-        if job.form_status == "closed":
+    if not has_independent_application(job):
+        if job.form_closed(now):
             return "O formulário encerrou as inscrições"
         if job.form_status == "unrelated":
             return "O formulário não é uma candidatura para esta vaga"
-    if job.precision == "first_seen" and job.form_status != "open" and not has_independent_application(job):
-        return "Formulário sem confirmação de inscrições abertas"
+        if job.precision == "first_seen" and job.form_status != "open":
+            return "Formulário sem confirmação de inscrições abertas"
     return None
 
 
 def has_independent_application(job: JobPosting) -> bool:
-    if google_form_url(job.url) or EXCLUSIVE_FORM.search(plain(job.description)):
+    if google_form_url(job.url) or EXCLUSIVE_FORM.search(plain(job.ad_description)):
         return False
     if job.application_url and not google_form_url(job.application_url):
         return True
@@ -124,9 +128,10 @@ def requires_experience(description: str) -> bool:
             prefix = part[max(0, match.start()-25):match.start()]
             if EMPLOYER_TENURE.search(part[:match.start()]) and not required:
                 continue
-            if re.search(rf"(?:\b[012]\s*{RANGE_SEPARATOR}|\bate|\bup to)\s*$", prefix) or re.search(
-                rf"\b[012]\s*{RANGE_SEPARATOR}\s*{YEARS}{UNIT}", match.group()
-            ):
+            lower = r"(?:[0-9]|[12][0-9]|3[0-5])" if re.search(r"\b(?:meses|months?)\b", match[0]) else LOW_YEARS
+            low_range = rf"\b{lower}\s*{RANGE_SEPARATOR}|\b(?:entre|between)\s+{lower}\s+(?:e|and)"
+            if re.search(rf"(?:{low_range}|\bate|\bup to)\s*$", prefix) or re.search(
+                    rf"(?:{low_range})\s*(?:{YEARS}{UNIT}|{LONG_MONTHS})", match[0]):
                 continue
             return True
     return False
@@ -157,9 +162,9 @@ def publication_rejection(job: JobPosting, cutoff: datetime, now: datetime, prev
 def evaluate(job: JobPosting, settings: Settings, cutoff: datetime, now: datetime,
              previous_nube: datetime | None = None, records: list[Evidence] | None = None,
              *, first_seen: datetime | None = None, form_cutoff: datetime | None = None) -> Decision:
-    if application_closed(job.description, now):
+    if job.ad_closed(now):
         return Decision(eligible=False, reason=APPLICATION_CLOSED)
-    if not job.form_url or job.form_status != "open":
+    if job.form_status != "open" or not job.active_form_at(now):
         form_cutoff = None
     elif form_cutoff is None:
         form_cutoff = min(cutoff, now - timedelta(days=settings.forms_lookback_days))
@@ -172,10 +177,10 @@ def evaluate_application(job: JobPosting, settings: Settings, records: list[Evid
                          *, now: datetime | None = None) -> Decision:
     if reason := application_rejection(job, now):
         return Decision(eligible=False, reason=reason)
-    fit = evaluate_fit(job, settings, records)
+    fit = evaluate_fit(job, settings, records, now=now)
     # Uma falha de leitura não desfaz uma incompatibilidade já confirmada no mesmo formulário.
     if fit.eligible and job.form_status == "listed" and job.form_details:
-        last_verified = evaluate_fit(job.model_copy(update={"form_status": "open"}), settings, records)
+        last_verified = evaluate_fit(job.model_copy(update={"form_status": "open"}), settings, records, now=now)
         if not last_verified.eligible:
             return last_verified
     if fit.eligible and fit.score < settings.min_score:
@@ -183,9 +188,10 @@ def evaluate_application(job: JobPosting, settings: Settings, records: list[Evid
     return fit
 
 
-def evaluate_fit(job: JobDetails, settings: Settings, records: list[Evidence] | None = None) -> Decision:
+def evaluate_fit(job: JobDetails, settings: Settings, records: list[Evidence] | None = None,
+                 *, now: datetime | None = None) -> Decision:
     if isinstance(job, JobPosting):
-        job = job.profile_details
+        job = job.profile_details_at(now)
     text = NEGATED_SKILLS.sub("", CLAUSE_BOUNDARY.sub("; ", plain(job.title + "\n" + job.description)))
     evidence = relevant_evidence(text, records or [])
 

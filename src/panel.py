@@ -7,7 +7,7 @@ from string import Template
 from tempfile import NamedTemporaryFile
 
 from src.core.config import Settings
-from src.core.forms import BR, application_closed, application_deadline, google_form_url
+from src.core.forms import BR, application_deadline, google_form_url
 from src.core.models import FORM_VERIFICATION_AGE, STATUS_LABELS, Decision, JobPosting
 from src.filters.workplace import workplace
 from src.filters.rules import has_independent_application
@@ -68,11 +68,15 @@ def card(row, *, in_last_hunt: bool = False) -> str:
     details = "".join(f"<li>{escape(fact)}</li>" for fact in facts)
     link = escape(job.url, quote=True)
     now = datetime.now(BR)
-    ad_deadline = deadline_timestamp(job.description)
-    ad_closed = application_closed(job.description, now)
+    ad_deadline = min(filter(None, (deadline_timestamp(job.ad_description),
+                                    int(job.expires_at.timestamp()) if job.expires_at else 0)), default=0)
+    ad_closed = job.ad_closed(now)
     form_description = job.form_details.description if job.form_details else ""
     form_deadline = min(filter(None, (ad_deadline, deadline_timestamp(form_description))), default=0)
-    form_closed = job.form_status == "closed" or ad_closed or application_closed(form_description, now)
+    form_closed = ad_closed or job.form_closed(now)
+    form_only = bool(job.form_url) and not has_independent_application(job)
+    selection_deadline = form_deadline if form_only else ad_deadline
+    closed = ad_closed or (form_only and form_closed)
     form = 0 if form_closed else 2 if job.verified_form else int(bool(job.active_form))
     verified_until = int((job.form_checked_at + FORM_VERIFICATION_AGE).timestamp()) if form == 2 else 0
     if verified_until and form_deadline:
@@ -139,11 +143,12 @@ def card(row, *, in_last_hunt: bool = False) -> str:
     description = (job.full_description.strip() or job.description.strip()).replace("\r\n", "\n").replace("\r", "\n")
     description_class = "job-description" if description else "job-description job-description-empty"
     description_text = escape(description or "Descrição indisponível nesta fonte. Consulte o anúncio original.")
-    return f"""<article class="job" data-url="{link}" data-status="{status}" data-time="{int(date.timestamp())}" data-score="{decision.score}" data-form="{form}" data-form-until="{verified_until}" data-form-deadline="{form_deadline}" data-application-deadline="{ad_deadline}" data-last-hunt="{int(in_last_hunt)}">
+    return f"""<article class="job" data-url="{link}" data-status="{status}" data-time="{int(date.timestamp())}" data-score="{decision.score}" data-form="{form}" data-form-until="{verified_until}" data-form-deadline="{form_deadline}" data-application-deadline="{ad_deadline}" data-selection-deadline="{selection_deadline}" data-closed="{int(closed)}" data-has-progress="{int(any(progress.values()))}" data-last-hunt="{int(in_last_hunt)}">
       <div class="job-top"><p class="company">{company}</p><span class="score" aria-label="Aderência {score} de 10">{score}<small>/10</small></span></div>
       <h2>{headline}</h2>
       <p class="meta">{escape(location)} · {escape(SOURCE_NAMES.get(job.source, job.source))}
       <span class="status-label">{escape(status_label)}</span></p>
+      <p class="application-state"{"" if closed else " hidden"}>Candidaturas encerradas</p>
       <div class="status-track" role="img" aria-label="{escape(track_label, quote=True)}">{steps}</div>
       <ul class="process-preview"{"" if timeline else " hidden"}>{timeline}</ul>
       {form_note}

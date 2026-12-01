@@ -35,6 +35,10 @@ from src.storage.repository import Repository
     ("Dev Jr", "Remote - LATAM", "", True, True),
     ("Dev Jr", "", "100% remoto. US-only.", True, False),
     ("Dev Jr", "Brasil", "Remote role; hybrid work required.", True, False),
+    ("Dev Jr", "", "Trabalho no home office com Python.", False, True),
+    ("Dev Jr", "", "No remote work available.", True, False),
+    ("Junior Developer", "Remote – North America", "Python", True, False),
+    ("Junior Developer", "", "You must be based in France. Remote role.", True, False),
 ])
 def test_remote_evidence(job, settings, title, location, description, flag, allowed):
     posting = job.model_copy(update=dict(title=title, location=location, is_remote=flag, description=description))
@@ -239,7 +243,7 @@ def test_transient_form_read_failure_preserves_prior_rejection_and_open_recheck_
 
         async def fetch(self, query):
             yield job.model_copy(update={"title": "Desenvolvedor Júnior", "source": "github", "location": "",
-                                         "is_remote": True, "description": f"100% remoto. Inscreva-se: {short}", "published_at": now})
+                                         "is_remote": True, "description": f"100% remoto com Python. Inscreva-se: {short}", "published_at": now})
 
     async def fake_read(client, url, roles):
         return state["response"]

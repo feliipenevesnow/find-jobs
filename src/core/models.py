@@ -23,6 +23,7 @@ STATUS_LABELS = {
     "descartada": "Descartada",
 }
 FORM_VERIFICATION_AGE = timedelta(hours=24)
+FORM_SECTION = "\n\nInformações do formulário\n"
 Precision = Literal["timestamp", "day", "native", "discovery", "first_seen", "updated", "unknown"]
 Workplace = Literal["unknown", "remote", "hybrid", "onsite"]
 FormStatus = Literal["listed", "open", "closed", "unrelated", "auxiliary"]
@@ -108,6 +109,8 @@ class JobPosting(JobDetails):
     application_url: str | None = None
     published_at: AwareDatetime | None = None
     updated_at: AwareDatetime | None = None
+    expires_at: AwareDatetime | None = None
+    detail_checked_at: AwareDatetime | None = None
     form_url: str | None = None
     form_listed_url: str | None = None
     form_status: FormStatus = "listed"
@@ -143,13 +146,35 @@ class JobPosting(JobDetails):
         raise ValueError("Link público de Google Forms inválido")
 
     @property
+    def ad_description(self) -> str:
+        if self.source == "github" and "<!--" in self.description:
+            return re.sub(r"<!--.*?(?:-->|$)", "", self.description, flags=re.S).strip()
+        if self.source in ("infojobs", "vagascom"):
+            detail = self.full_description.partition(FORM_SECTION)[0].strip()
+            if detail and detail != self.description.strip():
+                return self.description + "\n\n" + detail
+        return self.description
+
+    def ad_closed(self, now: datetime | None = None) -> bool:
+        from src.core.forms import application_closed
+        now = now or datetime.now(timezone.utc)
+        return bool(self.expires_at and self.expires_at <= now) or application_closed(self.ad_description, now)
+
+    def form_closed(self, now: datetime | None = None) -> bool:
+        from src.core.forms import application_closed
+        return self.form_status == "closed" or bool(self.form_details and application_closed(self.form_details.description, now))
+
+    @property
     def active_form(self) -> str | None:
-        from src.core.forms import AUXILIARY_FORM, application_closed
+        return self.active_form_at()
+
+    def active_form_at(self, now: datetime | None = None) -> str | None:
+        from src.core.forms import AUXILIARY_FORM
         if not self.form_url or self.form_status not in ("listed", "open"):
             return None
         if self.form_details and AUXILIARY_FORM.search(plain(self.form_details.title)):
             return None
-        return None if application_closed(self.description) else self.form_url
+        return None if self.ad_closed(now) or self.form_closed(now) else self.form_url
 
     @property
     def verified_form(self) -> str | None:
@@ -160,12 +185,20 @@ class JobPosting(JobDetails):
 
     @property
     def profile_details(self) -> JobDetails:
-        if self.form_status != "open" or not self.active_form or not self.form_details:
+        return self.profile_details_at()
+
+    def profile_details_at(self, now: datetime | None = None) -> JobDetails:
+        description = self.ad_description
+        title = self.title
+        if self.form_details and self.form_status == "open" and self.active_form_at(now):
+            if self.form_details.title != title:
+                title += "\n" + self.form_details.title
+            if self.form_details.description and self.form_details.description != description:
+                description += "\n" + self.form_details.description
+        if title == self.title and description == self.description:
             return self
-        if self.title == self.form_details.title and self.description == self.form_details.description:
-            return self
-        return self.model_copy(update={"title": self.title + "\n" + self.form_details.title,
-                                       "description": self.description + "\n" + self.form_details.description})
+        return JobDetails(title=title, description=description, location=self.location, is_remote=self.is_remote,
+                          workplace=self.workplace, applicant_regions=self.applicant_regions, source=self.source, level=self.level)
 
     @computed_field
     @property

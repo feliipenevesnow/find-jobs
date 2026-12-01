@@ -72,8 +72,7 @@ class Gupy(BaseCollector):
                         container = soup.select_one("article") or soup.select_one("main")
                         if full := full_posting_text(container, structured):
                             job.full_description = full
-                            if not job.description:
-                                job.description = full
+                            job.description = structured if job.description else full
                         detail_mode = modes.get((info.get("workplaceType") or "").lower())
                         if detail_mode:
                             job.workplace = detail_mode

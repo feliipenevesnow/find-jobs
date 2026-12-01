@@ -37,9 +37,9 @@ class Github(BaseCollector):
                 title = row["title"]
                 labels = " ".join(i["name"] for i in row.get("labels", []) if isinstance(i, dict))
                 body = row.get("body") or ""
-                cleaned = re.sub(r"\n{3,}", "\n\n", re.sub(r"<!--.*?-->", "", body, flags=re.S)).strip() if "<!--" in body else ""
+                cleaned = re.sub(r"\n{3,}", "\n\n", re.sub(r"<!--.*?(?:-->|$)", "", body, flags=re.S)).strip() if "<!--" in body else body
                 full_description = cleaned if cleaned and cleaned != body.strip() else ""
-                candidates = application_forms(body)
+                candidates = application_forms(cleaned)
                 form = next(iter(candidates)) if len(candidates) == 1 else None
                 if (form_search or (stamp and stamp < self.ctx.cutoff)) and not (form or form_alias_pair(candidates)):
                     continue

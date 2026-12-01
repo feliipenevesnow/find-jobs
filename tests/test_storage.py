@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from contextlib import closing
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -72,6 +72,28 @@ def test_uncertain_requires_explicit_release(tmp_path, job, now):
         assert repo.retry(key) and len(repo.pending(now)) == 1
 
 
+def test_repeated_titles_do_not_transfer_an_application_between_requisitions(tmp_path, job, now):
+    decision = Decision(eligible=True, reason="perfil", score=7)
+    def opening(source, url):
+        return job.model_copy(update={"source": source, "url": url})
+    with closing((repo := Repository(tmp_path / "requisicoes.db")).db):
+        first = opening("gupy", "https://empresa.gupy.io/jobs/12")
+        second = opening("gupy", "https://empresa.gupy.io/jobs/13")
+        first_id = repo.record(first, decision, now)
+        repo.set_status(first_id, "entrevista")
+        second_id = repo.record(second, decision, now)
+        copy = opening("linkedin", "https://linkedin.com/jobs/view/123")
+        copy_id = repo.record(copy, decision, now)
+        assert len({first_id, second_id, copy_id}) == 3
+        assert repo.record(first, decision, now) == first_id
+        assert repo.record(second, decision, now) == second_id
+        assert repo.lookup(copy)[0]["status"] == repo.lookup(second)[0]["status"] == "nova"
+        assert repo.lookup(first)[0]["status"] == "entrevista"
+        later = opening("indeed", "https://br.indeed.com/viewjob?jk=5")
+        later.published_at = now + timedelta(days=40)
+        assert repo.record(later, decision, later.published_at) not in {first_id, second_id, copy_id}
+
+
 def test_legacy_db_migration_adds_progress_normalizes_salva_and_merges_url_duplicates(tmp_path, job, now):
     path = tmp_path / "legacy_v0.db"
     decision = Decision(eligible=True, reason="perfil", score=8.0)
@@ -123,6 +145,7 @@ def test_legacy_db_migration_adds_progress_normalizes_salva_and_merges_url_dupli
         assert len(rows) == 2
         merged = rows[first.url]
         assert merged["status"] == "entrevista"
+        assert merged["delivery"] == "sent"
         assert merged["progress"] == "{}"
         assert JobPosting.model_validate_json(merged["posting"]).full_description == duplicate.full_description
         assert rows[other.url]["status"] == "nova"

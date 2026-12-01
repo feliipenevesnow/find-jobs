@@ -24,6 +24,11 @@ def test_normalize_url_preserves_identity():
     ("Não exigimos graduação, mas exigimos 3 anos de experiência.", True),
     ("Obrigatório: de 2–4 anos de experiência com Python.", False),
     ("Requisitos: Git, experiência de 3 anos é um diferencial.", False),
+    ("At least three years of professional experience", True),
+    ("Between two and four years of experience", False),
+    ("Experiência mínima de 36 meses", True),
+    ("Experiência de 24–36 meses", False),
+    ("Experiência de 2–4 anos", False),
 ])
 def test_required_years(text, blocked):
     assert requires_experience(text) is blocked

@@ -8,9 +8,8 @@ from xml.etree import ElementTree
 import httpx
 from bs4 import BeautifulSoup
 
-from src.collectors.base import (BaseCollector, content, full_posting_text, log, meta, names, parse_time,
+from src.collectors.base import (BaseCollector, closing_time, content, full_posting_text, log, meta, names, parse_time,
                                    safe_error, schema_job_text, schema_jobs)
-from src.collectors.careers import expired
 from src.collectors.google_forms import NON_JOB, inspect_page, inspect_response
 from src.collectors.public_page import public_page
 from src.core.forms import (CALENDAR_DATE, CLOSED_APPLICATION, application_deadline, application_forms, calendar_date,
@@ -95,8 +94,8 @@ def web_posting(url, soup, ctx) -> JobPosting | None:
         item = next(iter(jobs.values()))
         if not item.get("title"):
             return None
-        description = content(item.get("description"))
-        full_description = full_posting_text(container, schema_job_text(item))
+        description = schema_job_text(item)
+        full_description = full_posting_text(container, description)
         regions = names(item.get("applicantLocationRequirements"))
         places = item.get("jobLocation") or []
         locations = []
@@ -118,7 +117,7 @@ def web_posting(url, soup, ctx) -> JobPosting | None:
             if form_alias_pair(candidates):
                 description += "\nCandidatura: " + " ".join(sorted(candidates))
         form = next(iter(candidates)) if len(candidates) == 1 else None
-        if expired(item.get("validThrough"), ctx.now) or CLOSED_APPLICATION.search(plain(visible)):
+        if CLOSED_APPLICATION.search(plain(visible)):
             description += "\nInscrições encerradas."
         elif deadline := application_deadline(visible):
             description = f"Prazo de candidatura: {deadline.isoformat()}\n{description}"
@@ -127,7 +126,7 @@ def web_posting(url, soup, ctx) -> JobPosting | None:
                           company=", ".join(names(item.get("hiringOrganization"))), location=", ".join(regions or locations),
                           applicant_regions=regions, is_remote="TELECOMMUTE" in names(item.get("jobLocationType")),
                           application_url=linked_application(url, container) or native_application,
-                          form_url=form, published_at=stamp,
+                          form_url=form, published_at=stamp, expires_at=closing_time(item.get("validThrough")),
                           precision="first_seen" if not stamp and (form or form_alias_pair(candidates) or native_application) else precision)
     if jobs or not container:
         return None

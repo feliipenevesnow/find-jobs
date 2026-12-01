@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 
 from src.collectors.base import BaseCollector, parse_time
 from src.core.forms import application_forms, form_alias_pair, google_form_url
-from src.core.models import JobPosting
+from src.core.models import JobPosting, canonical_url
 
 
 class JobSpy(BaseCollector):
@@ -55,7 +55,12 @@ class JobSpy(BaseCollector):
             stamp, precision = parse_time((row.get("date_posted") or "")[:10])
             description = row.get("description") or ""
             candidates = application_forms(description)
-            form = google_form_url(row.get("job_url_direct") or "") or (next(iter(candidates)) if len(candidates) == 1 else None)
+            direct = row.get("job_url_direct") or ""
+            form = google_form_url(direct) or (next(iter(candidates)) if len(candidates) == 1 else None)
+            try:
+                application_url = canonical_url(direct) if direct and not google_form_url(direct) else None
+            except ValueError:
+                application_url = None
             if form_search and not (form or form_alias_pair(candidates)):
                 continue
             if not form_search:
@@ -68,7 +73,7 @@ class JobSpy(BaseCollector):
                 title=row["title"], company=row.get("company") or "", location=row.get("location") or "",
                 is_remote=bool(row.get("is_remote")), url=row["job_url"], source=self.name,
                 published_at=stamp, precision=precision, salary=salary, level=row.get("job_level") or "",
-                form_url=form, description=description,
+                form_url=form, application_url=application_url, description=description,
             )
         await asyncio.sleep(1.5 if self.name == "linkedin" else 0.5)
 

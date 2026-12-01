@@ -6,7 +6,8 @@ from src.core.models import JobDetails, Workplace, plain
 REMOTE = r"(?:remot[oa]s?|remote|home[ -]?office|home[ -]based|teletrabalho|telecommut(?:e|ing)|work(?:ing)? from home)"
 OFFICE = r"(?:presencia(?:l|is)|hibrid[oa]s?|hybrid|on[ -]?site|in[ -]person)"
 TECHNICAL = re.compile(r"\b(?:hybrid (?:cloud|apps?|systems?|environments?)|(?:nuvem|aplicacao|arquitetura|ambiente)s? hibrid[oa]s?|remote (?:access|support|desktop|sensing|procedure)|(?:acesso|suporte|monitoramento|atendimento) remot[oa])\b")
-NEGATION = re.compile(rf"\b(?:nao|sem|not|no|non)[ -]+(?:(?:e|sera|oferecemos|permite|aceita|ha|is|a|fully|totalmente|100\s*%|trabalho|work|modelo|opcao|possibilidade|de|em|trabalhamos)\s+){{0,5}}{REMOTE}\b"
+NEGATION = re.compile(rf"\b(?:nao|sem|not|non)[ -]+(?:(?:e|sera|oferecemos|permite|aceita|ha|is|a|fully|totalmente|100\s*%|trabalho|work|modelo|opcao|possibilidade|de|em|trabalhamos)\s+){{0,5}}{REMOTE}\b"
+                      r"|\bno (?:remote (?:work|option|positions?)|work from home)\b|\bno[- ]remote\b"
                       rf"|\b{REMOTE}\s+(?:nao (?:disponivel|permitido)|is not (?:available|allowed))")
 ONSITE = re.compile(
     rf"\b(?:modelo|modalidade|regime|formato|trabalho|trabalh[oa]r?|atuacao|vaga|posicao|position|workplace|role|work model)"
@@ -35,9 +36,13 @@ REMOTE_TEXT = re.compile(
     r"|\b(?:atuar|trabalhar|trabalhando)\s+(?:remotamente|de forma remota)\b"
     r"|\b(?:trabalhe de (?:casa|qualquer lugar)|work from anywhere)\b", re.M)
 BR_REGION = re.compile(r"\b(?:bra[sz]il|br|bra|latam|latin america|america latina|south america|america do sul|americas|amer|worldwide|global|mundial|anywhere|qualquer lugar)\b")
-FOREIGN = r"(?:united states|usa|us|u\.s\.?|eua|estados unidos|canada|united kingdom|uk|europe|europa|emea|apac|india|germany|portugal|australia|argentina|chile|uruguai|uruguay|paraguai|paraguay|colombia|mexico|peru|bolivia|equador|ecuador|venezuela)"
+FOREIGN = (r"(?:united states|usa|us|u\.s\.?|eua|estados unidos|canada|north america|america do norte|"
+           r"united kingdom|reino unido|uk|europe(?:an union)?|europa|uniao europeia|emea|apac|india|"
+           r"germany|alemanha|france|franca|spain|espanha|portugal|australia|argentina|chile|uruguai|"
+           r"uruguay|paraguai|paraguay|colombia|mexico|peru|bolivia|equador|ecuador|venezuela)")
 FOREIGN_ONLY = re.compile(
     rf"\b{FOREIGN}[- ]only\b|\b(?:only (?:in|within)|must (?:reside|live|be (?:located|based)) in|"
+    rf"(?:candidates|applicants) (?:must be|need to be) (?:located|based) in|"
     rf"residir (?:em|nos?|nas?)|(?:apenas|somente|exclusivamente) (?:em|nos?|nas?)|"
     rf"para (?:residentes|candidatos residentes|pessoas residentes) (?:em|nos?|nas?)|"
     rf"for (?:residents|candidates based|applicants based) in)\s+(?:(?:the|os)\s+)?{FOREIGN}\b"
@@ -88,14 +93,16 @@ def available_from_brazil(job: JobDetails) -> bool:
         return False
     location = plain(job.location)
     text = plain(job.title + "\n" + job.description)
-    if re.search(r"\b(?:exclud(?:es|ing)|except|exceto|menos)\s+(?:o\s+)?bra[sz]il\b", text + " " + location):
+    if re.search(r"\b(?:exclud(?:es|ing)|except|exceto|menos)\s+(?:o\s+)?bra[sz]il\b", "\n".join((text, location, regions))):
         return False
     restrictions = list(FOREIGN_ONLY.finditer(text + "\n" + location))
     if restrictions:
         return all(BRAZIL_ALTERNATIVE.match(match.string, match.end()) for match in restrictions)
+    if regions:
+        return True
     if not BR_REGION.search(location) and re.search(rf"\b{FOREIGN}\b", location):
         return False
     designation = plain(job.title) + " " + location
-    if not BR_REGION.search(designation) and re.search(rf"\bremote\s*[-(/|: ]+\s*{FOREIGN}\b", designation):
+    if not BR_REGION.search(designation) and re.search(rf"\bremote\s*[-–—(/|: ]+\s*{FOREIGN}\b", designation):
         return False
     return True

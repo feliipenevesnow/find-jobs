@@ -100,6 +100,7 @@ a:hover,summary:hover{text-decoration:underline}
 a.form-link{display:inline-flex;align-items:center;background:var(--pine);color:white;border-radius:.55rem;padding:.35rem .7rem;font-size:.85rem;text-decoration:none}
 a.form-link:hover{background:#313978}
 .form-note{font-size:.85rem;color:var(--pine);margin:.4rem 0;font-weight:650}
+.application-state{display:inline-flex;align-items:center;margin:.48rem 0 0;padding:.14rem .55rem;border-radius:1rem;background:#ffe6ec;color:#9e2941;font-size:.78rem;font-weight:700}
 .coverage{margin:0 0 1rem;padding:.65rem .9rem;border:1px solid #fff;border-radius:.8rem;background:var(--glass);overflow:auto}.coverage table{border-collapse:collapse;margin-top:.5rem;font-size:.85rem}
 .coverage th,.coverage td{text-align:left;padding:.3rem .65rem;border-bottom:1px solid var(--line)}
 details{min-width:0}
@@ -153,7 +154,7 @@ const fold = value => value.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
 function cardSearchText(card) {
   const parts = [];
   for (const child of card.children) {
-    if (child.classList && child.classList.contains('tracker')) continue;
+    if (child.hidden || (child.classList && child.classList.contains('tracker'))) continue;
     parts.push(child.textContent);
   }
   return fold(parts.join(' '));
@@ -168,6 +169,16 @@ function expireFormBadges() {
   let changed = false;
   let next = Infinity;
   for (const card of cards) {
+    const selectionDeadline = Number(card.dataset.selectionDeadline) * 1000;
+    if (selectionDeadline > now) {
+      next = Math.min(next, selectionDeadline);
+    } else if (selectionDeadline && card.dataset.closed !== '1') {
+      card.dataset.closed = '1';
+      const state = card.querySelector('.application-state');
+      if (state) state.hidden = false;
+      refreshCardText(card);
+      changed = true;
+    }
     const adDeadline = Number(card.dataset.applicationDeadline) * 1000;
     const portal = card.querySelector('[data-portal-link]');
     if (portal && adDeadline) {
@@ -207,6 +218,7 @@ function update() {
   const floor = Number(period.value) ? Date.now()/1000 - Number(period.value)*86400 : 0;
   const term = fold(search.value.trim());
   const matching = cards.filter(card => {
+    if (card.dataset.closed === '1' && card.dataset.status === 'nova' && card.dataset.hasProgress !== '1') return false;
     const inPeriod = (period.value !== 'last' || card.dataset.lastHunt === '1') && Number(card.dataset.time) >= floor;
     const statusOk = statusFilter.value === 'todas'
       || (statusFilter.value === 'ativas' ? card.dataset.status !== 'descartada' : statusFilter.value === card.dataset.status);

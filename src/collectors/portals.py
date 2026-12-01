@@ -8,7 +8,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from src.collectors import monitor_parsers as parsers
-from src.collectors.base import (BaseCollector, content, full_posting_text, log, parse_time, safe_error,
+from src.collectors.base import (BaseCollector, closing_time, content, full_posting_text, log, parse_time, safe_error,
                                    schema_job_text, schema_jobs)
 from src.collectors.public_page import public_page
 from src.core.models import JobPosting, normalized
@@ -54,6 +54,8 @@ async def fetch_full_description(client: httpx.AsyncClient, job: JobPosting) -> 
         headings = [normalized(h.get_text(" ", strip=True)) for h in soup.select("h1")]
         if not structured and not any(_title_matches(title, heading) for heading in headings):
             return ""
+        if matched and (expires_at := closing_time(matched.get("validThrough"))):
+            job.expires_at = expires_at
         details = next(
             (node for selector in DETAIL_SELECTORS
              if (node := soup.select_one(selector)) and node.get_text(" ", strip=True)),
@@ -89,7 +91,8 @@ class HtmlBoard(BaseCollector):
             yield JobPosting(source=self.name, title=row["title"], url=row["job_url"],
                              company=row["company"], location=row["location"], level=row.get("level", ""),
                              is_remote=row.get("remote", False), workplace=row.get("workplace", "unknown"),
-                             description=row["description"], form_url=row.get("form_url"), published_at=stamp, precision=precision)
+                             description=row["description"], form_url=row.get("form_url"), published_at=stamp, precision=precision,
+                             applicant_regions=row.get("applicant_regions", []), expires_at=closing_time(row.get("valid_through")))
 
 
 def _nube_value(entry: Any) -> str:

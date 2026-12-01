@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -178,7 +179,7 @@ LIVE_UI_SNIPPET = """
     });
 
     let polling = false;
-    function startPolling() {
+    function startPolling(showLastHunt = false) {
       if (polling) return;
       polling = true;
       btn.disabled = true;
@@ -193,6 +194,7 @@ LIVE_UI_SNIPPET = """
           if (!data.hunting) {
             if (data.panel_updated) {
               const filters = Object.fromEntries(panelFilters.map(input => [input.id, input.value]));
+              if (showLastHunt) filters.period = 'last';
               history.replaceState({ ...history.state, findJobsRefresh: { filters, error: data.last_error } }, '');
               window.location.reload();
               return;
@@ -229,7 +231,7 @@ LIVE_UI_SNIPPET = """
           body: JSON.stringify(period.value ? { hours: value } : {})
         });
         if (res.ok) {
-          startPolling();
+          startPolling(period.value !== '');
         } else if (res.status === 409) {
           showMessage('Já há uma busca em andamento. Aguarde para iniciar outra.');
           startPolling();
@@ -305,6 +307,7 @@ LIVE_UI_SNIPPET = """
       const failure = info.status === 'reprovada' && LABELS[progress.etapa_reprovacao]
         ? progress.etapa_reprovacao : null;
       card.dataset.status = info.status;
+      card.dataset.hasProgress = Object.values(progress).some(Boolean) ? '1' : '0';
       statusLabel.textContent = LABELS[info.status];
       statusTrack.setAttribute('aria-label', failure ? 'Reprovação na etapa ' + LABELS[failure] : 'Etapa: ' + LABELS[info.status]);
       const targetStage = info.status === 'reprovada' ? failure : info.status;
@@ -424,7 +427,7 @@ def next_alarm_label(now_br: datetime) -> str:
 def ensure_panel_exists(settings: Settings, config_path: Path | None = None) -> Path:
     panel_path = settings.database.parent / "painel.html"
     template = ROOT / "src" / "panel.html"
-    inputs = [template, template.with_suffix(".py"), settings.resume]
+    inputs = [template, template.with_suffix(".py"), settings.resume, settings.database]
     if config_path:
         inputs.append(config_path)
     if not panel_path.is_file() or any(p.is_file() and p.stat().st_mtime > panel_path.stat().st_mtime for p in inputs):
@@ -542,21 +545,17 @@ def read_jobs_map_and_stats(settings: Settings) -> tuple[dict, dict]:
 
 def render_live_panel(config_path: Path, auto_hunt: bool = True) -> bytes:
     settings = Settings.read(config_path.resolve())
+    jobs_map, stats = read_jobs_map_and_stats(settings)
     panel_path = ensure_panel_exists(settings, config_path)
     html = panel_path.read_text(encoding="utf-8")
-    jobs_map, stats = read_jobs_map_and_stats(settings)
     alarm_info = {"next_label": stats["next_alarm"]} if auto_hunt else None
-    injected = (
-        LIVE_UI_SNIPPET
-        .replace("__STATUS_LABELS_JSON__", json.dumps(STATUS_LABELS, ensure_ascii=False).replace("</", "<\\/"))
-        .replace("__REJECTION_STAGES_JSON__", json.dumps(list(REJECTION_STAGES), ensure_ascii=False).replace("</", "<\\/"))
-        .replace("__JOBS_MAP_JSON__", json.dumps(jobs_map, ensure_ascii=False).replace("</", "<\\/"))
-        .replace("__INITIAL_HUNTING__", "true" if HUNT_LOCK.locked() else "false")
-        .replace("__LAST_HUNT_ERROR__", json.dumps(SERVER_STATE["last_error"], ensure_ascii=False).replace("</", "<\\/"))
-        .replace("__DEFAULT_HOURS__", str(settings.hours))
-        .replace("__MAX_HOURS__", str(MAX_SEARCH_HOURS))
-        .replace("__ALARM_INFO_JSON__", json.dumps(alarm_info, ensure_ascii=False).replace("</", "<\\/"))
-    )
+    values = {
+        "STATUS_LABELS_JSON": STATUS_LABELS, "REJECTION_STAGES_JSON": REJECTION_STAGES,
+        "JOBS_MAP_JSON": jobs_map, "INITIAL_HUNTING": HUNT_LOCK.locked(), "LAST_HUNT_ERROR": SERVER_STATE["last_error"],
+        "DEFAULT_HOURS": settings.hours, "MAX_HOURS": MAX_SEARCH_HOURS, "ALARM_INFO_JSON": alarm_info,
+    }
+    injected = re.sub(r"__([A-Z_]+)__", lambda m: json.dumps(values[m[1]], ensure_ascii=False).replace("<", "\\u003c"),
+                      LIVE_UI_SNIPPET)
     if "</body>" in html:
         html = html.replace("</body>", injected + "\n</body>", 1)
     else:
@@ -620,6 +619,8 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.send_header("Pragma", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'")
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
@@ -694,6 +695,15 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             route = parsed.path
+            if route in ("/api/hunt", "/api/status"):
+                origin = self.headers.get("Origin")
+                if ((origin is not None and origin.lower() != "http://" + self.headers.get("Host", "").lower())
+                        or self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Abra o painel na mesma origem."})
+                    return
+                if self.headers.get_content_type() != "application/json":
+                    self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": "Envie os dados em JSON."})
+                    return
 
             if route == "/api/hunt":
                 try:

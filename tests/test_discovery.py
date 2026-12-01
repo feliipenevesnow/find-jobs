@@ -56,6 +56,42 @@ def test_greenhouse_reads_details_and_never_uses_edit_date_as_publication(settin
     assert all(not evaluate(j, settings, now-timedelta(hours=36), now).eligible for j in jobs)
 
 
+def test_board_limit_prioritizes_recent_entry_roles_and_reads_ashby_country(settings, now, monkeypatch):
+    settings.results_per_search = 1
+    settings.ashby_boards = {"empresa": "Empresa"}
+    def posting(title, hours):
+        return {"title": title, "publishedAt": (now - timedelta(hours=hours)).isoformat(),
+                "jobUrl": "https://jobs.ashbyhq.com/empresa/123", "workplaceType": "Remote",
+                "descriptionPlain": "Python", "location": "Austin", "address": {"postalAddress": {"addressCountry": "USA"}}}
+    junior = posting("Junior Software Engineer", 6)
+    rows = [posting("Senior Software Engineer", 1), junior]
+    def read(_):
+        return httpx.Response(200, json={"jobs": rows})
+    jobs, _ = collect(Ashby, "ashby", settings, now, read, monkeypatch)
+    assert len(jobs) == 1 and jobs[0].title == junior["title"]
+    assert not evaluate_fit(jobs[0], settings).eligible
+    junior["secondaryLocations"] = [{"location": "São Paulo", "address": {"addressCountry": "BR"}}]
+    junior["applyUrl"] = "/relative-invalid-apply"
+    jobs, _ = collect(Ashby, "ashby", settings, now, read, monkeypatch)
+    assert len(jobs) == 1 and jobs[0].application_url is None
+    assert evaluate_fit(jobs[0], settings).eligible
+
+
+def test_structured_requirements_and_exact_expiration_reach_selection(settings, now):
+    ctx = Context(settings, now, 36, None, set(), None)
+    item = {"@type": "JobPosting", "title": "Developer Jr", "description": {"description": "Remote role."},
+            "skills": "Python", "experienceRequirements": {"@type": "OccupationalExperienceRequirements", "monthsOfExperience": "36"},
+            "datePosted": now.isoformat(), "validThrough": (now + timedelta(hours=1)).isoformat()}
+    def posting():
+        soup = BeautifulSoup('<script type="application/ld+json">' + json.dumps(item) + '</script>', "html.parser")
+        return web_posting("https://empresa.test/jobs/1", soup, ctx)
+    assert "três ou mais anos" in evaluate(posting(), settings, ctx.cutoff, now).reason
+    item["experienceInPlaceOfEducation"] = True
+    job = posting()
+    assert evaluate(job, settings, ctx.cutoff, now).eligible
+    assert evaluate(job, settings, ctx.cutoff, job.expires_at).reason == "Candidaturas encerradas no anúncio"
+
+
 def test_amazon_and_himalayas_use_source_dates_and_country(settings, now, monkeypatch):
     def amazon(request):
         assert request.url.params["normalized_country_code[]"] == "BRA"

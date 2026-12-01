@@ -2,14 +2,13 @@
 Consulte licenses/monitor-vagas.txt. Adaptados para nível, modalidade e datas brasileiras.
 """
 import html
-import json
 import re
 import unicodedata
 from datetime import date, datetime, timedelta
 from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
-from src.collectors.base import BR, content
+from src.collectors.base import BR, content, names, parse_time, schema_job_text, schema_jobs
 from src.core.forms import application_form
 
 
@@ -254,56 +253,40 @@ def _extrair_jsonld(sopa):
     """Nível 1: JSON-LD JobPosting. No teste real do InfoJobs não existe, mas
     fica: custa uma varredura e é a estrutura que não quebra com CSS."""
     vagas = []
-    for tag in sopa.find_all("script", attrs={"type": "application/ld+json"}):
-        try:
-            dados = json.loads(tag.string or "")
-        except (ValueError, TypeError):
+    for item in schema_jobs(sopa):
+        url = _limpar(item.get("url") or "")
+        m = _URL_VAGA.search(url)
+        if not m or not item.get("title"):
             continue
-        fila = dados if isinstance(dados, list) else [dados]
-        expandido = []
-        for c in fila:
-            if isinstance(c, dict) and isinstance(c.get("@graph"), list):
-                expandido.extend(c["@graph"])
-            else:
-                expandido.append(c)
 
-        for item in expandido:
-            if not isinstance(item, dict) or item.get("@type") != "JobPosting":
-                continue
-            url = _limpar(item.get("url") or "")
-            m = _URL_VAGA.search(url)
-            if not m:
-                continue
+        local, jl = "", item.get("jobLocation")
+        if isinstance(jl, list) and jl:
+            jl = jl[0]
+        if isinstance(jl, dict) and isinstance(jl.get("address"), dict):
+            address = jl["address"]
+            local = ", ".join(names(address.get("addressLocality")) + names(address.get("addressRegion")))
+        published = item.get("datePosted")
+        if not parse_time(published)[0] and isinstance(published, str):
+            try:
+                day = datetime.fromisoformat(published).date()
+            except ValueError:
+                day = _parse_data(published)
+            published = day.isoformat() if day else ""
 
-            local, jl = "", item.get("jobLocation")
-            if isinstance(jl, list) and jl:
-                jl = jl[0]
-            if isinstance(jl, dict) and isinstance(jl.get("address"), dict):
-                end = jl["address"]
-                local = f"{_limpar(end.get('addressLocality'))}, " \
-                        f"{_limpar(end.get('addressRegion'))}".strip(" ,")
-
-            org = item.get("hiringOrganization") or {}
-            publicada = None
-            if item.get("datePosted"):
-                try:
-                    publicada = datetime.fromisoformat(
-                        str(item["datePosted"]).replace("Z", "+00:00")).date()
-                except ValueError:
-                    publicada = _parse_data(str(item["datePosted"]))
-
-            vagas.append({
-                "id": f"ij-{m.group(1)}",
-                "site": "infojobs",
-                "title": _limpar(item.get("title")),
-                "company": _limpar(org.get("name") if isinstance(org, dict) else ""),
-                "location": local,
-                "job_url": url if url.startswith("http") else INFOJOBS_BASE + url,
-                "remote": item.get("jobLocationType") == "TELECOMMUTE",
-                "date_posted": publicada.strftime("%Y-%m-%d") if publicada else "",
-                "description": content(item.get("description")),
-                "_via": "json-ld",
-            })
+        vagas.append({
+            "id": f"ij-{m.group(1)}",
+            "site": "infojobs",
+            "title": _limpar(item["title"]),
+            "company": ", ".join(names(item.get("hiringOrganization"))),
+            "location": local,
+            "applicant_regions": names(item.get("applicantLocationRequirements")),
+            "job_url": url if url.startswith("http") else INFOJOBS_BASE + url,
+            "remote": "TELECOMMUTE" in names(item.get("jobLocationType")),
+            "date_posted": published,
+            "valid_through": item.get("validThrough"),
+            "description": schema_job_text(item),
+            "_via": "json-ld",
+        })
     return vagas
 
 

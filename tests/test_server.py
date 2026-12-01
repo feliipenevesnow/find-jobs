@@ -45,6 +45,7 @@ def test_http_server_serves_live_panel_and_updates_status(tmp_path, job, setting
             assert resp.status == 200
             data = json.loads(resp.read().decode("utf-8"))
             assert data["ok"] is True
+            assert resp.headers["X-Content-Type-Options"] == "nosniff"
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/favicon.ico", timeout=5) as resp:
             assert resp.status == 200
@@ -61,12 +62,19 @@ def test_http_server_serves_live_panel_and_updates_status(tmp_path, job, setting
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/status",
             data=json.dumps({"id": job_id, "status": "candidatado"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             assert resp.status == 200
             assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+
+        for header, value, expected in (("Content-Type", "text/plain", 415), ("Origin", "null", 403)):
+            invalid = urllib.request.Request(req.full_url, data=req.data, headers=dict(req.header_items()))
+            invalid.add_header(header, value)
+            with pytest.raises(urllib.error.HTTPError) as rejected:
+                urllib.request.urlopen(invalid, timeout=5)
+            assert rejected.value.code == expected
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as resp:
             st = json.loads(resp.read().decode("utf-8"))

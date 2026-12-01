@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 from collections import Counter
@@ -20,11 +21,11 @@ from src.collectors.jobspy import JobSpy
 from src.collectors.portals import HtmlBoard, Nube, fetch_full_description
 from src.collectors.web import WebSearch
 from src.core.config import Settings
-from src.core.forms import AUXILIARY_FORM, application_closed, application_form, google_form_url
-from src.core.models import Decision, JobPosting, normalized, plain
+from src.core.forms import AUXILIARY_FORM, application_form, google_form_url
+from src.core.models import FORM_SECTION, Decision, JobPosting, normalized, plain
 from src.filters.ai import PRIORITY, assess
 from src.filters.profile import read_profile
-from src.filters.rules import TIME_FILTERS, evaluate, evaluate_application, publication_rejection
+from src.filters.rules import TIME_FILTERS, contains_any, evaluate, evaluate_application, evaluate_fit, publication_rejection
 from src.storage.repository import Repository
 
 COLLECTORS = {"gupy": Gupy, "github": Github, "linkedin": JobSpy, "indeed": JobSpy,
@@ -38,7 +39,6 @@ FORM_LABELS = {
     "unrelated": "Vaga de desenvolvimento não confirmada no formulário",
     "auxiliary": "Formulário auxiliar",
 }
-FORM_SECTION = "\n\nInformações do formulário\n"
 
 
 def print_evidence(console: Console, decision: Decision):
@@ -56,7 +56,7 @@ def print_ai_usage(console: Console, repo: Repository, settings: Settings):
 
 async def verify_form(job, ctx, checks, repo):
     link = job.form_url
-    if application_closed(job.description, ctx.now):
+    if job.ad_closed(ctx.now):
         job.form_status, job.form_checked_at = "closed", ctx.now
         return
     previous_details = job.form_details
@@ -78,7 +78,7 @@ async def verify_form(job, ctx, checks, repo):
     if job.form_status == "listed":
         for row in repo.lookup(job):
             previous = JobPosting.model_validate_json(row["posting"])
-            if previous.form_url and link in (previous.form_url, previous.form_listed_url or application_form(previous.description)):
+            if previous.form_url and link in (previous.form_url, previous.form_listed_url or application_form(previous.ad_description)):
                 job.form_url, job.form_details = previous.form_url, previous.form_details
                 if previous.form_status in ("closed", "unrelated", "auxiliary"):
                     job.form_status = previous.form_status
@@ -104,10 +104,51 @@ async def verify_form(job, ctx, checks, repo):
 
 
 async def refresh_saved_forms(ctx, repo, checks, records=None):
+    accepted = set()
     for row in repo.forms_due(ctx.form_cutoff, ctx.now - timedelta(hours=12), ctx.settings.results_per_search):
         job = JobPosting.model_validate_json(row["posting"])
         await verify_form(job, ctx, checks, repo)
-        repo.record(job, evaluate_application(job, ctx.settings, records, now=ctx.now), ctx.now)
+        if row["eligible_at"] is None:
+            decision = evaluate(job, ctx.settings, ctx.cutoff, ctx.now, ctx.last_nube, records,
+                                first_seen=datetime.fromisoformat(row["collected_at"]), form_cutoff=ctx.form_cutoff)
+        else:
+            decision = evaluate_application(job, ctx.settings, records, now=ctx.now)
+        repo.record(job, decision, ctx.now)
+        if decision.eligible and job.verified_form:
+            accepted.add(job.url)
+    return accepted
+
+
+async def enrich_portal_description(job: JobPosting, ctx: Context, repo: Repository, pages: dict, dry: bool) -> None:
+    if job.full_description or job.ad_closed(ctx.now):
+        return
+    cached = repo.db.execute("SELECT posting FROM jobs WHERE url=?", (job.url,)).fetchone()
+    previous = JobPosting.model_validate_json(cached["posting"]) if cached else None
+    prior_text = previous.full_description.partition(FORM_SECTION)[0].strip() if previous else ""
+    same_summary = previous and previous.description == job.description
+    fresh = same_summary and prior_text and previous.detail_checked_at and previous.detail_checked_at >= ctx.now - timedelta(days=1)
+    key = (job.url, job.description)
+    if key not in pages:
+        detail, checked_at = prior_text, previous.detail_checked_at if same_summary else None
+        expiry = previous.expires_at if same_summary else None
+        has_form = bool(job.form_url or application_form(job.description))
+        cutoff = ctx.form_cutoff if has_form else ctx.cutoff
+        in_window = bool(job.published_at and cutoff <= job.published_at <= ctx.now) or (not job.published_at and has_form)
+        if not dry and not fresh and in_window and contains_any(job.title, ctx.settings.roles):
+            fit = evaluate_fit(job, ctx.settings)
+            if fit.eligible or fit.reason in (
+                "Nível de entrada não identificado",
+                "Trabalho remoto não confirmado no anúncio",
+                "Desenvolvimento sem evidência de software",
+                "Localização fora do perfil",
+            ):
+                if fetched := await fetch_full_description(ctx.client, job):
+                    detail, checked_at, expiry = fetched, ctx.now, job.expires_at
+                elif job.expires_at:
+                    expiry = job.expires_at
+        pages[key] = detail, checked_at, expiry
+    job.full_description, job.detail_checked_at, expiry = pages[key]
+    job.expires_at = job.expires_at or expiry
 
 
 async def review_finalists(client, candidates, provider, resume, repo, settings, dry):
@@ -146,7 +187,6 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
         sources = [COLLECTORS[name](name, ctx) for name in dict.fromkeys(settings.sources)]
         form_checks = {}
         description_pages = {}
-        candidate_ids = set()
 
         async def ingest(collector):
             count = 0
@@ -156,10 +196,12 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
             async for job in collector.collect():
                 count += 1
                 observed = datetime.now(timezone.utc)
+                if job.source in ("infojobs", "vagascom"):
+                    await enrich_portal_description(job, ctx, repo, description_pages, dry)
                 if not job.form_url and job.source != "himalayas":
-                    job.form_url = application_form(job.description)
+                    job.form_url = application_form(job.ad_description)
                     if not job.form_url:
-                        job.form_url, job.form_listed_url = await resolve_application_form(job.description, ctx, form_checks)
+                        job.form_url, job.form_listed_url = await resolve_application_form(job.ad_description, ctx, form_checks)
                 if job.form_url and job.precision == "unknown" and not job.published_at:
                     job.precision = "first_seen"
                 first_seen = observed
@@ -172,35 +214,6 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
                     job.form_checked_at = observed
                 decision = evaluate(job, settings, ctx.cutoff, observed, ctx.last_nube, records,
                                     first_seen=first_seen, form_cutoff=ctx.form_cutoff)
-                base_full, form_sep, form_extra = job.full_description.partition(FORM_SECTION)
-                has_full = bool(base_full) and (not form_sep or base_full != job.description.strip())
-                previous = None
-                if not has_full:
-                    previous = next((saved for row in repo.lookup(job)
-                                     if (saved := JobPosting.model_validate_json(row["posting"])).url == job.url
-                                     and saved.full_description), None)
-                if decision.eligible and not dry and job.source in ("infojobs", "vagascom") and not has_full:
-                    if job.url not in description_pages:
-                        previous_full = previous.full_description.partition(FORM_SECTION)[0].strip() if previous else ""
-                        if previous and previous.description == job.description and previous_full:
-                            description_pages[job.url] = previous_full
-                        else:
-                            description_pages[job.url] = (
-                                await fetch_full_description(ctx.client, job) or previous_full
-                            )
-                    fetched = description_pages[job.url]
-                    if fetched:
-                        if form_sep and form_extra and f" {normalized(form_extra)} " not in f" {normalized(fetched)} ":
-                            job.full_description = f"{fetched}{FORM_SECTION}{form_extra}"
-                        else:
-                            job.full_description = fetched
-                elif not has_full and previous:
-                    previous_full = previous.full_description.partition(FORM_SECTION)[0].strip()
-                    if previous_full:
-                        if form_sep and form_extra and f" {normalized(form_extra)} " not in f" {normalized(previous_full)} ":
-                            job.full_description = f"{previous_full}{FORM_SECTION}{form_extra}"
-                        else:
-                            job.full_description = previous_full
                 job_id = repo.record(job, decision, observed, keep_approved=decision.reason in TIME_FILTERS)
                 if decision.eligible:
                     saved = repo.db.execute("SELECT posting,decision,collected_at FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -212,10 +225,9 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
                             decision = evaluate(job, settings, ctx.cutoff, observed, ctx.last_nube, records,
                                                 first_seen=datetime.fromisoformat(saved["collected_at"]), form_cutoff=ctx.form_cutoff)
                 if decision.eligible:
-                    candidate_ids.add(job_id)
-                    accepted.add(job_id)
+                    accepted.add(job.url)
                     if job.verified_form:
-                        forms.add(job_id)
+                        forms.add(job.url)
                 if job.form_url:
                     reason = "" if job.verified_form and decision.eligible else (
                         FORM_LABELS.get(job.form_status, "Formulário não verificado")
@@ -237,27 +249,41 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
             return stat, accepted, forms
 
         outcomes = await asyncio.gather(*(ingest(c) for c in sources))
-        await refresh_saved_forms(ctx, repo, form_checks, records)
+        refreshed = await refresh_saved_forms(ctx, repo, form_checks, records)
         closed_forms = {link for collector in sources for link in getattr(collector, "closed_forms", ())}
         for link, check in form_checks.items():
             inspection = await check
             if inspection.status == "closed":
                 closed_forms.update((link, inspection.url))
-        affected = repo.confirm_form_closures(closed_forms, settings, datetime.now(timezone.utc), records)
+        finished = datetime.now(timezone.utc)
+        repo.confirm_form_closures(closed_forms, settings, finished, records)
+        urls = refreshed | {url for _, accepted, _ in outcomes for url in accepted}
+        final_ids = {}
+        verified_ids = set()
+        candidates = {}
+        for row in repo.db.execute(
+            """SELECT a.alias, j.* FROM aliases a JOIN jobs j ON j.id=a.job_id
+               WHERE a.alias IN (SELECT 'url:' || value FROM json_each(?))""", (json.dumps(sorted(urls)),)
+        ):
+            job_id = row["id"]
+            if job_id not in candidates:
+                job = JobPosting.model_validate_json(row["posting"])
+                decision = Decision.model_validate_json(row["decision"])
+                if not decision.eligible or not evaluate(job, settings, ctx.cutoff, finished, ctx.last_nube, records,
+                                                        first_seen=datetime.fromisoformat(row["collected_at"]),
+                                                        form_cutoff=ctx.form_cutoff).eligible:
+                    continue
+                candidates[job_id] = (job, decision)
+                if job.verified_form:
+                    verified_ids.add(job_id)
+            final_ids[row["alias"][4:]] = job_id
         stats = []
         for stat, accepted, forms in outcomes:
-            rejected = {job_id for job_id in accepted if affected.get(job_id) is False}
-            stat["approved"] -= len(rejected)
-            stat["forms"] -= len(forms.intersection(affected))
-            candidate_ids.difference_update(rejected)
+            stat["approved"] = len({final_ids[url] for url in accepted if url in final_ids})
+            stat["forms"] = len({final_ids[url] for url in forms if url in final_ids} & verified_ids)
             stats.append(stat)
         if provider != "none" and resume:
-            candidates = []
-            for job_id in candidate_ids:
-                row = repo.db.execute("SELECT posting,decision FROM jobs WHERE id=?", (job_id,)).fetchone()
-                if row and (decision := Decision.model_validate_json(row["decision"])).eligible:
-                    candidates.append((JobPosting.model_validate_json(row["posting"]), decision))
-            await review_finalists(private, candidates, provider, resume, repo, settings, dry)
+            await review_finalists(private, candidates.values(), provider, resume, repo, settings, dry)
         summary = Table("Fonte", "Lidas", "Aprovadas", "Forms encontrados", "Verificados abertos",
                         "Forms aprovados", "Erros", header_style="cyan", expand=False)
         for stat in stats:
@@ -270,7 +296,7 @@ async def hunt(settings: Settings, repo: Repository, hours: int, dry: bool, skip
         for reason, count in form_reasons.most_common():
             console.print(Text(f"  Forms · {reason} · {count}"))
         successful = sum(bool(source.successes) for source in sources)
-        result_ids = None if extend_forms else candidate_ids
+        result_ids = None if extend_forms else set(candidates)
         if not dry:
             repo.finish_hunt(hours, sum(s["read"] for s in stats), successful, len(sources),
                              sum(source.errors for source in sources), stats, result_ids=result_ids)

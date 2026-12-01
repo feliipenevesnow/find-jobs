@@ -82,7 +82,11 @@ def _schema_text(value: Any) -> str:
     if isinstance(value, list):
         return "\n".join(text for entry in value if (text := _schema_text(entry)))
     if isinstance(value, dict):
-        return "\n".join(text for key in ("name", "description") if (text := _schema_text(value.get(key))))
+        parts = [text for key in ("name", "description", "credentialCategory") if (text := _schema_text(value.get(key)))]
+        months = str(value.get("monthsOfExperience", "")).strip()
+        if re.fullmatch(r"[0-9]{1,4}", months):
+            parts.append(f"Experiência mínima de {int(months)} meses")
+        return "\n".join(parts)
     return ""
 
 
@@ -98,6 +102,9 @@ def schema_job_text(item: dict[str, Any]) -> str:
         missing = [line for line in text.splitlines() if (key := normalized(line)) and f" {key} " not in seen]
         if missing:
             block = "\n".join(missing)
+            if field == "experienceRequirements":
+                heading = "Alternativa à formação (opcional)" if item.get("experienceInPlaceOfEducation") is True else "Requisitos"
+                block = f"{heading}: {block}"
             sections.append(block)
             seen += normalized(block) + " "
     return "\n\n".join(sections)
@@ -115,6 +122,19 @@ def parse_time(value: str | None) -> tuple[datetime | None, Precision]:
     except ValueError:
         pass
     return None, "unknown"
+
+
+def closing_time(value: str | None) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    try:
+        stamp = datetime.fromisoformat(value)
+        if len(value) == 10:
+            stamp += timedelta(days=1)
+        return stamp if stamp.tzinfo else stamp.replace(tzinfo=BR)
+    except (ValueError, OverflowError):
+        return None
 
 
 @dataclass

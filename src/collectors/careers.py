@@ -1,6 +1,6 @@
 import re
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
 from urllib.parse import urljoin
@@ -9,21 +9,25 @@ from xml.etree import ElementTree
 import httpx
 from bs4 import BeautifulSoup
 
-from src.collectors.base import (BR, BaseCollector, content, full_posting_text, log, names, parse_time,
+from src.collectors.base import (BR, BaseCollector, closing_time, content, full_posting_text, log, names, parse_time,
                                    safe_error, schema_job_text, schema_jobs)
 from src.core.forms import application_form, google_form_url
-from src.core.models import JobPosting
+from src.core.models import JobPosting, canonical_url
 from src.filters.rules import contains_any
 
 
-def expired(value: str | None, now: datetime) -> bool:
-    stamp, precision = parse_time(value)
-    if stamp is None and isinstance(value, str):
-        try:
-            stamp = datetime.fromisoformat(value).replace(tzinfo=BR)
-        except ValueError:
-            return False
-    return bool(stamp and (stamp + timedelta(days=precision == "day")) <= now)
+def board_candidates(rows, ctx, *date_fields):
+    candidates = []
+    for row in rows:
+        stamp, _ = parse_time(next((row[key] for key in date_fields if row.get(key)), None))
+        if stamp and (stamp < ctx.form_cutoff or stamp > ctx.now):
+            continue
+        title = row["title"]
+        entry = contains_any(title, ctx.settings.positive)
+        level = 0 if contains_any(title, ctx.settings.blocked) else 2 if entry else 1
+        candidates.append(((level, bool(stamp and stamp >= ctx.cutoff), stamp.timestamp() if stamp else 0), row))
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return [row for _, row in candidates[:ctx.settings.results_per_search]]
 
 
 class Greenhouse(BaseCollector):
@@ -35,27 +39,19 @@ class Greenhouse(BaseCollector):
         rows = (await self.get(endpoint)).json()["jobs"]
         relevant = [r for r in rows if r.get("id") and r.get("absolute_url")
                     and contains_any(r.get("title") or "", self.ctx.settings.roles)]
-        relevant.sort(key=lambda r: r.get("first_published") or r.get("updated_at") or "", reverse=True)
-        for row in relevant[:self.ctx.settings.results_per_search]:
-            # Uma edição recente pode ser de uma vaga antiga. Só first_published prova a publicação.
-            latest, _ = parse_time(row.get("first_published") or row.get("updated_at"))
-            if latest and (latest < self.ctx.form_cutoff or
-                           (latest < self.ctx.cutoff and not contains_any(row["title"], self.ctx.settings.positive))):
-                continue
+        for row in board_candidates(relevant, self.ctx, "first_published", "updated_at"):
             try:
                 detail = (await self.get(f"{endpoint}/{row['id']}")).json()
             except (httpx.HTTPError, ValueError) as error:
                 self.errors += 1
                 log.warning("greenhouse · %s/%s · %s", query, row["id"], safe_error(error))
                 continue
-            if expired(detail.get("application_deadline"), self.ctx.now):
-                continue
             stamp, precision = parse_time(detail.get("first_published") or row.get("first_published"))
             yield JobPosting(source=self.name, title=row["title"], url=row["absolute_url"],
                              company=detail.get("company_name") or self.ctx.settings.greenhouse_boards[query],
                              location=(row.get("location") or {}).get("name") or "",
                              description=content(unescape(detail.get("content") or "")),
-                             precision=precision, published_at=stamp)
+                             precision=precision, published_at=stamp, expires_at=closing_time(detail.get("application_deadline")))
 
 
 class Ashby(BaseCollector):
@@ -66,16 +62,26 @@ class Ashby(BaseCollector):
         response = await self.get(f"https://api.ashbyhq.com/posting-api/job-board/{query}")
         rows = [r for r in response.json()["jobs"] if r.get("isListed") is not False and r.get("jobUrl")
                 and contains_any(r.get("title") or "", self.ctx.settings.roles)]
-        rows.sort(key=lambda r: r.get("publishedAt") or "", reverse=True)
-        for row in rows[:self.ctx.settings.results_per_search]:
+        for row in board_candidates(rows, self.ctx, "publishedAt"):
             stamp, precision = parse_time(row.get("publishedAt"))
             locations = [row, *(row.get("secondaryLocations") or [])]
             places = [loc.get("location") for loc in locations if loc.get("location")]
-            countries = [loc["address"]["addressCountry"] for loc in locations
-                         if (loc.get("address") or {}).get("addressCountry")]
+            regions = []
+            has_country = False
+            for loc in locations:
+                address = loc.get("address") or {}
+                country = names((address.get("postalAddress") or address).get("addressCountry"))
+                has_country = has_country or bool(country)
+                regions.extend(country or names(loc.get("location")))
             mode = {"Remote": "remote", "Hybrid": "hybrid", "OnSite": "onsite"}.get(row.get("workplaceType"), "unknown")
+            raw_apply = row.get("applyUrl")
+            try:
+                apply_url = canonical_url(raw_apply) if isinstance(raw_apply, str) and raw_apply.strip() else None
+            except ValueError:
+                apply_url = None
             yield JobPosting(source=self.name, title=row["title"], company=self.ctx.settings.ashby_boards[query],
-                             url=row["jobUrl"], location=" / ".join(places), applicant_regions=countries + places if countries else [],
+                             url=row["jobUrl"], application_url=apply_url, location=" / ".join(places),
+                             applicant_regions=regions if has_country else [],
                              workplace=mode, is_remote=mode == "remote", level=row.get("employmentType") or "",
                              description=content(row.get("descriptionHtml")) or row.get("descriptionPlain") or "",
                              published_at=stamp, precision=precision)
@@ -136,15 +142,14 @@ class Himalayas(BaseCollector):
                 if not url or url in seen or not row.get("title") or not row.get("pubDate"):
                     continue
                 seen.add(url)
-                if row.get("expiryDate") and row["expiryDate"] <= self.ctx.now.timestamp():
-                    continue
                 regions = row.get("locationRestrictions") or []
                 form = google_form_url(url)
                 yield JobPosting(source=self.name, title=row["title"], url=form or url, form_url=form, company=row.get("companyName") or "",
                                  location=", ".join(regions) or "Mundial", applicant_regions=regions,
                                  level=" ".join(row.get("seniority") or []), workplace="remote", is_remote=True,
                                  description=content(row.get("description") or row.get("excerpt")), precision="updated",
-                                 updated_at=datetime.fromtimestamp(row["pubDate"], timezone.utc))
+                                 updated_at=datetime.fromtimestamp(row["pubDate"], timezone.utc),
+                                 expires_at=datetime.fromtimestamp(row["expiryDate"], timezone.utc) if row.get("expiryDate") else None)
                 if len(seen) >= limit:
                     return
 
@@ -211,16 +216,16 @@ class ProgramaThor(BaseCollector):
             if not jobs:
                 continue
             item = jobs[0]
-            if not item.get("title") or expired(item.get("validThrough"), self.ctx.now):
+            if not item.get("title"):
                 continue
-            description = content(item.get("description"))
+            description = schema_job_text(item)
             container = (
                 detail_soup.select_one("article")
                 or detail_soup.select_one("main")
                 or detail_soup.select_one(".wrapper-content-job-show")
                 or detail_soup.select_one('[itemprop="description"]:not(meta)')
             )
-            form = application_form(description) or application_form(content(detail.text))
+            form = application_form(description) or (application_form(full_posting_text(container)) if container else None)
             stamp, precision = parse_time(item.get("datePosted"))
             regions = names(item.get("applicantLocationRequirements"))
             yield JobPosting(
@@ -233,7 +238,8 @@ class ProgramaThor(BaseCollector):
                 is_remote="TELECOMMUTE" in names(item.get("jobLocationType")),
                 form_url=form,
                 description=description,
-                full_description=full_posting_text(container, schema_job_text(item)),
+                full_description=full_posting_text(container, description),
                 published_at=stamp,
+                expires_at=closing_time(item.get("validThrough")),
                 precision=precision,
             )

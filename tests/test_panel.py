@@ -19,6 +19,23 @@ from src.storage.repository import Repository
 from src.collectors.base import BaseCollector
 
 
+def test_saved_deadline_expires_without_a_new_hunt_and_keeps_tracking(tmp_path, job):
+    now = datetime.now(timezone.utc)
+    expiry = now - timedelta(seconds=1)
+    ended = job.model_copy(update={"expires_at": expiry})
+    with closing((repo := Repository(tmp_path / "prazos.db")).db):
+        key = repo.record(ended, Decision(eligible=True, score=8, reason="aberta na coleta"), now - timedelta(days=1))
+        assert not list(repo.visible_approved())
+        assert not list(repo.panel_jobs())
+        repo.set_status(key, "entrevista")
+        html = write_panel(repo, tmp_path).read_text(encoding="utf-8")
+        card = BeautifulSoup(html, "html.parser").select_one(".job")
+        assert card["data-status"] == "entrevista" and card["data-closed"] == "1"
+        assert int(card["data-application-deadline"]) == int(expiry.timestamp())
+        assert not card.select_one(".application-state").has_attr("hidden")
+        assert ".application-state{" in html
+
+
 def test_history_survives_age_filter_and_escapes_titles(tmp_path, job, settings, monkeypatch):
     now = datetime.now(timezone.utc)
     risky = job.model_copy(update={"title": "Desenvolvedor Jr <img src=x>", "published_at": now - timedelta(days=4)})
