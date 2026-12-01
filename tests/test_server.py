@@ -69,12 +69,36 @@ def test_http_server_serves_live_panel_and_updates_status(tmp_path, job, setting
             assert resp.status == 200
             assert json.loads(resp.read().decode("utf-8"))["ok"] is True
 
-        for header, value, expected in (("Content-Type", "text/plain", 415), ("Origin", "null", 403)):
-            invalid = urllib.request.Request(req.full_url, data=req.data, headers=dict(req.header_items()))
-            invalid.add_header(header, value)
-            with pytest.raises(urllib.error.HTTPError) as rejected:
-                urllib.request.urlopen(invalid, timeout=5)
-            assert rejected.value.code == expected
+        invalid = urllib.request.Request(
+            req.full_url,
+            data=req.data,
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as rejected:
+            urllib.request.urlopen(invalid, timeout=5)
+        assert rejected.value.code == 415
+
+        for origin in ("null", "https://painel.externo.example"):
+            cross = urllib.request.Request(
+                req.full_url,
+                data=req.data,
+                headers={"Content-Type": "application/json", "Origin": origin, "Sec-Fetch-Site": "cross-site"},
+                method="POST",
+            )
+            with urllib.request.urlopen(cross, timeout=5) as resp:
+                assert resp.status == 200
+                assert resp.headers["Access-Control-Allow-Origin"] == "*"
+                assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+
+        preflight = urllib.request.Request(
+            req.full_url,
+            headers={"Origin": "https://painel.externo.example", "Access-Control-Request-Method": "POST"},
+            method="OPTIONS",
+        )
+        with urllib.request.urlopen(preflight, timeout=5) as resp:
+            assert resp.status == 204
+            assert resp.headers["Access-Control-Allow-Origin"] == "*"
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as resp:
             st = json.loads(resp.read().decode("utf-8"))

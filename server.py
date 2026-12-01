@@ -620,7 +620,9 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.send_header("Pragma", "no-cache")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
@@ -637,6 +639,9 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
             if not isinstance(data, dict):
                 raise ValueError("Informe um objeto JSON")
             return data
+
+        def do_OPTIONS(self) -> None:
+            self._send_bytes(HTTPStatus.NO_CONTENT, b"", "text/plain; charset=utf-8", head_only=True)
 
         def do_HEAD(self) -> None:
             self._handle_get(head_only=True)
@@ -696,11 +701,6 @@ def make_handler(config_path: Path, auto_hunt: bool = True):
             parsed = urlparse(self.path)
             route = parsed.path
             if route in ("/api/hunt", "/api/status"):
-                origin = self.headers.get("Origin")
-                if ((origin is not None and origin.lower() != "http://" + self.headers.get("Host", "").lower())
-                        or self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")):
-                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Abra o painel na mesma origem."})
-                    return
                 if self.headers.get_content_type() != "application/json":
                     self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": "Envie os dados em JSON."})
                     return
